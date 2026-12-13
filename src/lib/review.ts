@@ -1,4 +1,4 @@
-import { AiError, aiConfigFromSettings, callModel, extractJson } from './ai';
+import { aiConfigFromSettings, callModel, runAiSpec, type AiSpec } from './ai';
 import { CATEGORY_NAMES } from './categories';
 import { fillMissingIssues } from './coverage';
 import { normalizeLevel } from './level';
@@ -149,29 +149,25 @@ function normalize(raw: unknown): ReviewResult {
   };
 }
 
-/**
- * 调用模型并把输出解析成需要的结构。
- * 输出格式不对时自动重试一次；接口本身报错则直接抛给用户。
- */
 export async function askJson<T>(system: string, user: string, parse: (raw: unknown) => T): Promise<{ value: T; model: string }> {
-  const cfg = aiConfigFromSettings();
-  let lastErr: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const out = await callModel(cfg, system, user);
-    try {
-      return { value: parse(extractJson(out)), model: cfg.model };
-    } catch (e) {
-      lastErr = e;
-    }
-  }
-  console.error('ai output parse failed', lastErr);
-  throw new AiError('AI 返回的格式不对，已自动重试仍然失败。可以再点一次，或在设置里换一个更强的模型。');
+  return runAiSpec({ system, user, parse });
+}
+
+export function reviewDiarySpec(text: string, level: string): AiSpec<ReviewResult> {
+  return {
+    system: systemPrompt(level),
+    user: `<diary>\n${text}\n</diary>`,
+    parse: (raw) => {
+      const result = normalize(raw);
+      result.issues = fillMissingIssues(text, result.corrected_text, result.issues);
+      return result;
+    },
+  };
 }
 
 export async function reviewDiary(text: string, level: string): Promise<{ result: ReviewResult; model: string }> {
-  const { value: result, model } = await askJson(systemPrompt(level), `<diary>\n${text}\n</diary>`, normalize);
-  result.issues = fillMissingIssues(text, result.corrected_text, result.issues);
-  return { result, model };
+  const { value, model } = await runAiSpec(reviewDiarySpec(text, level));
+  return { result: value, model };
 }
 
 /** 测试连接：发一条很短的请求 */

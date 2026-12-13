@@ -20,21 +20,9 @@ export async function api<T = Record<string, unknown>>(url: string, body?: unkno
   return data as T;
 }
 
-export function speak(text: string) {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
-  window.speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text);
-  u.lang = 'en-US';
-  u.rate = 0.9;
-  window.speechSynthesis.speak(u);
-  return true;
-}
+export { isSpeaking, speak, stopSpeaking } from './speech';
 
 /** 朗读搭配时把 sb. / sth. 读成完整的词 */
 export function speakable(term: string) {
   return term.replace(/\bsb\b\.?/gi, 'somebody').replace(/\bsth\b\.?/gi, 'something');
-}
-
-export function stopSpeaking() {
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
 }

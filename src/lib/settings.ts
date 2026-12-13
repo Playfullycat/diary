@@ -1,9 +1,11 @@
 import { all, get, run } from './db';
+import type { AiAvailability, AiMode } from './shared';
 
 /** 这些键不会出现在备份文件里，也不会原样返回给浏览器 */
-export const SECRET_KEYS = ['password_hash', 'session_secret', 'ai_api_key', 'webdav_pass', 'backup_password'];
+export const SECRET_KEYS = ['password_hash', 'session_secret', 'ai_api_key', 'webdav_pass', 'backup_password', 'tts_api_key'];
 
 export const DEFAULTS: Record<string, string> = {
+  ai_mode: 'api',
   ai_preset: 'anthropic',
   ai_protocol: 'anthropic',
   ai_base_url: 'https://api.anthropic.com',
@@ -47,5 +49,13 @@ export function publicSettings() {
   out.has_ai_api_key = !!s.ai_api_key;
   out.has_webdav_pass = !!s.webdav_pass;
   out.has_backup_password = !!s.backup_password;
+  out.has_tts_api_key = !!s.tts_api_key;
   return out;
+}
+
+export function aiAvailability(): AiAvailability {
+  const s = allSettings();
+  const mode: AiMode = s.ai_mode === 'manual' ? 'manual' : 'api';
+  const hasKey = !!s.ai_api_key;
+  return { mode, hasKey, apiReady: mode === 'api' && hasKey };
 }

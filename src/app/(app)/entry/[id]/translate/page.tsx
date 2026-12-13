@@ -2,7 +2,7 @@ import { notFound } from 'next/navigation';
 import { isBusy } from '@/lib/busy';
 import { get, type Entry } from '@/lib/db';
 import { latestReview } from '@/lib/review-state';
-import { getSetting } from '@/lib/settings';
+import { aiAvailability } from '@/lib/settings';
 import { getTranslation, transKey } from '@/lib/translation';
 import TranslateClient from './TranslateClient';
 
@@ -12,6 +12,8 @@ export default async function TranslatePage({ params }: { params: Promise<{ id: 
   if (!entry) notFound();
   const review = latestReview(id);
 
+  const ai = aiAvailability();
+
   return (
     <TranslateClient
       entryId={id}
@@ -19,7 +21,8 @@ export default async function TranslatePage({ params }: { params: Promise<{ id: 
       reviewed={!!review}
       translation={review ? getTranslation(review.id) : null}
       busy={isBusy(transKey(id))}
-      aiReady={!!getSetting('ai_api_key')}
+      aiMode={ai.mode}
+      aiReady={ai.apiReady}
     />
   );
 }

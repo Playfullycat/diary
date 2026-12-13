@@ -90,6 +90,13 @@ CREATE TABLE IF NOT EXISTS reading (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS dict_cache (
+  word TEXT PRIMARY KEY,
+  data TEXT NOT NULL,
+  model TEXT,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS passkeys (
   id TEXT PRIMARY KEY,
   public_key TEXT NOT NULL,
@@ -151,7 +158,11 @@ export function transaction<T>(fn: () => T): T {
     d.exec('COMMIT');
     return out;
   } catch (e) {
-    d.exec('ROLLBACK');
+    try {
+      d.exec('ROLLBACK');
+    } catch {
+      // SQLite 可能已因磁盘满等原因自动回滚，保留原始错误
+    }
     throw e;
   }
 }

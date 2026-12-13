@@ -4,7 +4,9 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { api, speak } from '@/lib/client';
 import { VERDICT_LABEL, diffWords, type TranslationView } from '@/lib/practice';
+import type { AiMode } from '@/lib/shared';
 import { useBusyRefresh } from '@/lib/use-busy';
+import ManualPromptModal from '../../../ManualPromptModal';
 
 interface Props {
   entryId: number;
@@ -13,27 +15,34 @@ interface Props {
   translation: TranslationView | null;
   /** 服务器上正在为这篇生成中文或点评 */
   busy: boolean;
+  aiMode: AiMode;
   aiReady: boolean;
 }
 
 const VERDICT_CLASS = { good: 'ok', minor: 'suggest', wrong: 'must' } as const;
 
-export default function TranslateClient({ entryId, date, reviewed, translation, busy, aiReady }: Props) {
+export default function TranslateClient({ entryId, date, reviewed, translation, busy, aiMode, aiReady }: Props) {
   const [tr, setTr] = useState(translation);
   const [answers, setAnswers] = useState<string[]>(translation?.answers ?? []);
   // 上次已经写过译文的，回来时直接显示对照
   const [revealed, setRevealed] = useState(!!translation?.answers.some(Boolean));
   const [working, setWorking] = useState<'' | 'create' | 'feedback'>('');
+  const [manualTask, setManualTask] = useState<{ kind: 'create' } | { kind: 'feedback'; answers: string[] } | null>(null);
   const [error, setError] = useState('');
   const waiting = busy || working !== '';
   useBusyRefresh(busy && working === '');
 
-  // 等待期间服务器刷新出了新结果（比如切走再回来）
+  // 等待期间服务器刷新出了新结果（比如切走再回来，或该日记重新批改后换了新回译）
   useEffect(() => {
     if (working !== '') return;
+    const switched = translation?.id !== tr?.id;
     setTr(translation);
-    if (translation && !tr) setAnswers(translation.answers);
-    if (translation?.feedback.some(Boolean)) setRevealed(true);
+    if (translation && (!tr || switched)) {
+      setAnswers(translation.sentences.map((_, i) => translation.answers[i] ?? ''));
+      setRevealed(translation.answers.some(Boolean) || translation.feedback.some(Boolean));
+    } else if (translation?.feedback.some(Boolean)) {
+      setRevealed(true);
+    }
     // 只在服务器数据变化时同步
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [translation]);
@@ -108,6 +117,33 @@ export default function TranslateClient({ entryId, date, reviewed, translation, 
     );
   }
 
+  const manualModal = manualTask && (
+    <ManualPromptModal
+      title={manualTask.kind === 'create' ? '生成回译中文 · 复制提示词' : '点评回译 · 复制提示词'}
+      loadPrompt={async () => {
+        const payload = manualTask.kind === 'create'
+          ? { action: 'create', manual: 'prompt' }
+          : { action: 'feedback', answers: manualTask.answers, manual: 'prompt' };
+        const out = await api<{ prompt?: string; translation?: TranslationView }>(url, payload);
+        if (out.translation) {
+          setTr(out.translation);
+          setAnswers(out.translation.answers);
+          return null;
+        }
+        return out.prompt ?? '';
+      }}
+      onImport={async (reply) => {
+        const payload = manualTask.kind === 'create'
+          ? { action: 'create', manual: 'import', reply }
+          : { action: 'feedback', answers: manualTask.answers, manual: 'import', reply };
+        const out = await api<{ translation: TranslationView }>(url, payload);
+        setTr(out.translation);
+        if (manualTask.kind === 'create') setAnswers(out.translation.answers);
+      }}
+      onClose={() => setManualTask(null)}
+    />
+  );
+
   if (!tr) {
     return (
       <>
@@ -116,14 +152,30 @@ export default function TranslateClient({ entryId, date, reviewed, translation, 
         <div className="card">
           <p>回译是把学过的句子变成自己的：AI 先把这篇日记的修改版逐句翻成中文，你看着中文把它写回英文，再和修改版对照，看哪些地方还没掌握。</p>
           <div className="row">
-            <button className="primary" onClick={create} disabled={waiting || !aiReady}>
-              {waiting ? (<><span className="spinner" />正在生成中文…</>) : '开始练习'}
-            </button>
+            {aiMode === 'manual' ? (
+              <button className="primary" onClick={() => setManualTask({ kind: 'create' })} disabled={waiting}>
+                开始练习
+              </button>
+            ) : (
+              <>
+                <button className="primary" onClick={create} disabled={waiting || !aiReady}>
+                  {waiting ? (<><span className="spinner" />正在生成中文…</>) : '开始练习'}
+                </button>
+                <button onClick={() => setManualTask({ kind: 'create' })} disabled={waiting}>复制提示词</button>
+              </>
+            )}
             <span className="muted small">
-              {!aiReady ? <>还没有配置 AI，<Link href="/settings">去设置</Link></> : waiting ? '通常需要 10–30 秒，可以先去别的页面。' : '会调用一次 AI，生成后保存下来，以后再练不用重新生成。'}
+              {aiMode === 'manual'
+                ? '手动模式：复制提示词让外部 AI 翻译句子，粘贴回复即可开始练习。'
+                : !aiReady
+                  ? <>还没有配置 API 密钥，可直接点「复制提示词」或<Link href="/settings">去设置</Link></>
+                  : waiting
+                    ? '通常需要 10–30 秒，可以先去别的页面。'
+                    : '会调用一次 AI，生成后保存下来，以后再练不用重新生成。'}
             </span>
           </div>
         </div>
+        {manualModal}
       </>
     );
   }
@@ -153,7 +205,10 @@ export default function TranslateClient({ entryId, date, reviewed, translation, 
               spellCheck={false}
               value={mine}
               placeholder="写出这句的英文"
-              onChange={(e) => setAnswers((prev) => prev.map((a, k) => (k === i ? e.target.value : a)))}
+              onChange={(e) => {
+                const val = e.target.value;
+                setAnswers((prev) => Array.from({ length: tr.sentences.length }, (_, k) => (k === i ? val : prev[k] ?? '')));
+              }}
             />
             {revealed && (
               <div className="trans-ref">
@@ -189,9 +244,20 @@ export default function TranslateClient({ entryId, date, reviewed, translation, 
           <button className="primary" onClick={reveal} disabled={answered === 0}>对照答案</button>
         ) : (
           <>
-            <button className="primary" onClick={askFeedback} disabled={waiting || answered === 0 || !aiReady}>
-              {waiting ? (<><span className="spinner" />AI 正在点评…</>) : hasFeedback ? '重新点评' : '让 AI 点评'}
-            </button>
+            {aiMode === 'manual' ? (
+              <button className="primary" onClick={() => setManualTask({ kind: 'feedback', answers: [...answers] })} disabled={waiting || answered === 0}>
+                {hasFeedback ? '重新点评' : '让 AI 点评'}
+              </button>
+            ) : (
+              <>
+                <button className="primary" onClick={askFeedback} disabled={waiting || answered === 0 || !aiReady}>
+                  {waiting ? (<><span className="spinner" />AI 正在点评…</>) : hasFeedback ? '重新点评' : '让 AI 点评'}
+                </button>
+                <button onClick={() => setManualTask({ kind: 'feedback', answers: [...answers] })} disabled={waiting || answered === 0}>
+                  复制提示词
+                </button>
+              </>
+            )}
             <button onClick={restart} disabled={waiting}>重新练一遍</button>
           </>
         )}
@@ -200,9 +266,14 @@ export default function TranslateClient({ entryId, date, reviewed, translation, 
             ? `已写 ${answered} / ${tr.sentences.length} 句，不会的可以先空着。`
             : waiting
               ? '通常需要 10–30 秒。'
-              : '标出来的词只是和参考不一样，不一定是错；拿不准时让 AI 点评（会调用一次 AI）。'}
+              : aiMode === 'manual'
+                ? '标出来的词只是和参考不一样，不一定是错；拿不准时点按钮复制提示词让外部 AI 点评。'
+                : !aiReady
+                  ? <>还没有配置 API 密钥，可直接点「复制提示词」或<Link href="/settings">去设置</Link></>
+                  : '标出来的词只是和参考不一样，不一定是错；拿不准时让 AI 点评（会调用一次 AI）。'}
         </span>
       </div>
+      {manualModal}
     </>
   );
 }

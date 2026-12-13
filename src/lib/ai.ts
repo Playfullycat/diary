@@ -49,21 +49,20 @@ function statusMessage(status: number, body: string) {
 }
 
 async function postJson(cfg: AiConfig, url: string, headers: Record<string, string>, body: unknown) {
-  let res: Response;
   try {
-    res = await fetch(url, {
+    const res = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(cfg.timeoutMs ?? TIMEOUT_MS),
     });
+    const text = await res.text();
+    return { status: res.status, ok: res.ok, text };
   } catch (e) {
     const name = (e as Error).name;
     if (name === 'TimeoutError' || name === 'AbortError') throw new AiError(timeoutMessage(cfg));
     throw new AiError(`连不上 AI 接口，请检查接口地址和网络。（${(e as Error).message}）`);
   }
-  const text = await res.text();
-  return { status: res.status, ok: res.ok, text };
 }
 
 async function callOpenAi(cfg: AiConfig, system: string, user: string) {
@@ -94,6 +93,14 @@ async function callOpenAi(cfg: AiConfig, system: string, user: string) {
 
 async function callAnthropic(cfg: AiConfig, system: string, user: string) {
   const baseURL = trimSlash(cfg.baseUrl).replace(/\/v1$/, '') || undefined;
+  if (baseURL) {
+    try {
+      const u = new URL(baseURL);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('protocol');
+    } catch {
+      throw new AiError('AI 接口地址格式不对，请填写完整的 http:// 或 https:// 地址。');
+    }
+  }
   const client = new Anthropic({ apiKey: cfg.apiKey, baseURL, timeout: cfg.timeoutMs ?? TIMEOUT_MS, maxRetries: cfg.timeoutMs ? 0 : 1 });
   try {
     const res = await client.messages.create({
@@ -102,6 +109,9 @@ async function callAnthropic(cfg: AiConfig, system: string, user: string) {
       system,
       messages: [{ role: 'user', content: user }],
     });
+    if (!res || !Array.isArray(res.content)) {
+      throw new AiError('AI 接口返回的不是预期的 Anthropic JSON 格式，接口地址可能不对。');
+    }
     if (res.stop_reason === 'refusal') throw new AiError('模型拒绝处理这篇内容，可以换个模型再试。');
     const text = res.content.map((b) => (b.type === 'text' ? b.text : '')).join('');
     if (!text) throw new AiError('AI 返回了空内容，请重试。');
@@ -115,7 +125,7 @@ async function callAnthropic(cfg: AiConfig, system: string, user: string) {
     if (e instanceof Anthropic.APIConnectionError)
       throw new AiError(`连不上 AI 接口，请检查接口地址和网络。（${e.message}）`);
     if (e instanceof Anthropic.APIError) throw new AiError(statusMessage(e.status ?? 0, e.message));
-    throw e;
+    throw new AiError(`调用 AI 接口失败：${(e as Error).message}`);
   }
 }
 
@@ -133,13 +143,16 @@ async function callGemini(cfg: AiConfig, system: string, user: string) {
     },
   );
   if (!r.ok) throw new AiError(statusMessage(r.status, r.text));
-  let data: { candidates?: { content?: { parts?: { text?: string }[] } }[] };
+  let data: { candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
   try {
     data = JSON.parse(r.text);
   } catch {
     throw new AiError('AI 接口返回的不是 JSON，接口地址可能不对。');
   }
-  const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('');
+  const text = data.candidates?.[0]?.content?.parts
+    ?.filter((p) => !p.thought)
+    .map((p) => p.text ?? '')
+    .join('');
   if (!text) throw new AiError('AI 返回了空内容，请重试。');
   return text;
 }
@@ -150,11 +163,68 @@ export async function callModel(cfg: AiConfig, system: string, user: string): Pr
   return callOpenAi(cfg, system, user);
 }
 
-/** 从模型输出里取出 JSON 对象（容忍代码块包裹和前后多余文字） */
+function tryParseObject(raw: string): { ok: true; value: unknown } | { ok: false } {
+  const s = raw.trim();
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start < 0 || end <= start) return { ok: false };
+  try {
+    return { ok: true, value: JSON.parse(s.slice(start, end + 1)) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export interface AiSpec<T> {
+  system: string;
+  user: string;
+  parse: (raw: unknown) => T;
+}
+
+export function formatPromptForAgent(spec: { system: string; user: string }): string {
+  return `${spec.system.trim()}\n\n---\n\n以下是本次输入内容：\n\n${spec.user.trim()}`;
+}
+
+export function parseManualReply<T>(spec: AiSpec<T>, rawText: string): { value: T; model: 'manual' } {
+  const trimmed = rawText.trim();
+  if (!trimmed) throw new AiError('请先粘贴 AI 返回的内容。');
+  const cleaned = trimmed.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  let parsed: unknown;
+  try {
+    parsed = extractJson(cleaned);
+  } catch {
+    throw new AiError('粘贴的内容里找不到完整的 JSON 对象，请完整复制 AI 的回复（带代码块标记也没关系）。');
+  }
+  try {
+    return { value: spec.parse(parsed), model: 'manual' };
+  } catch (e) {
+    throw new AiError(`AI 回复里的 JSON 缺少必要字段或数量不匹配（${(e as Error).message}），请让 AI 严格按提示词要求的 JSON 结构重新输出。`);
+  }
+}
+
+export async function runAiSpec<T>(spec: AiSpec<T>): Promise<{ value: T; model: string }> {
+  const cfg = aiConfigFromSettings();
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const out = await callModel(cfg, spec.system, spec.user);
+    try {
+      return { value: spec.parse(extractJson(out)), model: cfg.model };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  console.error('ai output parse failed', lastErr);
+  throw new AiError('AI 返回的格式不对，已自动重试仍然失败。可以再点一次，或在设置里换一个更强的模型。');
+}
+
+/** 从模型输出里取出 JSON 对象（优先解析代码块，容忍前后多余文字） */
 export function extractJson(text: string): unknown {
+  for (const m of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const parsed = tryParseObject(m[1]);
+    if (parsed.ok) return parsed.value;
+  }
   const cleaned = text.replace(/```(?:json)?/gi, '').trim();
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start < 0 || end <= start) throw new Error('no json');
-  return JSON.parse(cleaned.slice(start, end + 1));
+  const parsed = tryParseObject(cleaned);
+  if (parsed.ok) return parsed.value;
+  throw new Error('no json');
 }

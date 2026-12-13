@@ -4,7 +4,9 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/client';
 import { isCorrect, type ExerciseView } from '@/lib/practice';
+import type { AiMode } from '@/lib/shared';
 import { useBusyRefresh } from '@/lib/use-busy';
+import ManualPromptModal from '../ManualPromptModal';
 
 interface Props {
   groups: { name: string; count: number }[];
@@ -12,18 +14,22 @@ interface Props {
   entries: { id: number; date: string; state: 'new' | 'ready' | 'done' }[];
   /** 服务器上正在出题 */
   busy: boolean;
+  aiMode: AiMode;
   aiReady: boolean;
 }
 
 const MAX_FOCUS = 3;
 const TRANS_STATE = { new: '还没练', ready: '已生成，还没写', done: '练过' } as const;
 
-export default function PracticeClient({ groups, exercises, entries, busy, aiReady }: Props) {
+export default function PracticeClient({ groups, exercises, entries, busy, aiMode, aiReady }: Props) {
   const [list, setList] = useState(exercises);
   const [openId, setOpenId] = useState<number | null>(exercises[0]?.id ?? null);
   const [focus, setFocus] = useState(() => groups.slice(0, MAX_FOCUS).map((g) => g.name));
-  const [answers, setAnswers] = useState<string[]>([]);
+  const [answers, setAnswers] = useState<string[]>(() =>
+    exercises[0] ? exercises[0].questions.map((_, i) => exercises[0].answers[i] ?? '') : [],
+  );
   const [working, setWorking] = useState(false);
+  const [manualFocus, setManualFocus] = useState<string[] | null>(null);
   const [error, setError] = useState('');
   const waiting = busy || working;
   useBusyRefresh(busy && !working);
@@ -71,6 +77,7 @@ export default function PracticeClient({ groups, exercises, entries, busy, aiRea
     try {
       const out = await api<{ exercise: ExerciseView }>(`/api/exercises/${current.id}`, { answers }, 'PUT');
       setList((prev) => prev.map((x) => (x.id === out.exercise.id ? out.exercise : x)));
+      setAnswers(out.exercise.questions.map((_, i) => out.exercise.answers[i] ?? ''));
     } catch (e) {
       setError((e as Error).message);
     }
@@ -104,11 +111,26 @@ export default function PracticeClient({ groups, exercises, entries, busy, aiRea
               ))}
             </div>
             <div className="row">
-              <button className="primary" onClick={create} disabled={waiting || !aiReady || focus.length === 0}>
-                {waiting ? (<><span className="spinner" />正在出题…</>) : '出一组新题'}
-              </button>
+              {aiMode === 'manual' ? (
+                <button className="primary" onClick={() => setManualFocus([...focus])} disabled={waiting || focus.length === 0}>
+                  出一组新题
+                </button>
+              ) : (
+                <>
+                  <button className="primary" onClick={create} disabled={waiting || !aiReady || focus.length === 0}>
+                    {waiting ? (<><span className="spinner" />正在出题…</>) : '出一组新题'}
+                  </button>
+                  <button onClick={() => setManualFocus([...focus])} disabled={waiting || focus.length === 0}>复制提示词</button>
+                </>
+              )}
               <span className="muted small">
-                {!aiReady ? <>还没有配置 AI，<Link href="/settings">去设置</Link></> : waiting ? '通常需要 10–40 秒，可以先去别的页面。' : '每组 8 道左右，会调用一次 AI。'}
+                {aiMode === 'manual'
+                  ? '手动模式：复制提示词给外部 AI 出题，再粘贴回复导入。'
+                  : !aiReady
+                    ? <>还没有配置 API 密钥，可直接点「复制提示词」或<Link href="/settings">去设置</Link></>
+                    : waiting
+                      ? '通常需要 10–40 秒，可以先去别的页面。'
+                      : '每组 8 道左右，会调用一次 AI。'}
               </span>
             </div>
           </>
@@ -176,7 +198,7 @@ export default function PracticeClient({ groups, exercises, entries, busy, aiRea
           <h2>做过的练习</h2>
           {list.map((x) => (
             <button key={x.id} className={`history-item ${x.id === openId ? 'on' : ''}`} onClick={() => { setOpenId(x.id); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>
-              <span>{new Date(x.created_at).toLocaleDateString('zh-CN')}</span>
+              <span suppressHydrationWarning>{new Date(x.created_at).toLocaleDateString('zh-CN')}</span>
               <span className="muted small">{x.focus.join('、')}</span>
               <span className="spacer" />
               <span className={`badge ${x.done_at ? 'ok' : ''}`}>{x.done_at ? `${x.score} / ${x.questions.length}` : '还没做'}</span>
@@ -197,6 +219,19 @@ export default function PracticeClient({ groups, exercises, entries, busy, aiRea
           </Link>
         ))}
       </div>
+      {manualFocus && (
+        <ManualPromptModal
+          title="针对性出题 · 复制提示词"
+          loadPrompt={async () => (await api<{ prompt: string }>('/api/exercises', { focus: manualFocus, manual: 'prompt' })).prompt}
+          onImport={async (reply) => {
+            const out = await api<{ exercise: ExerciseView }>('/api/exercises', { focus: manualFocus, manual: 'import', reply });
+            setList((prev) => [out.exercise, ...prev]);
+            setOpenId(out.exercise.id);
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          onClose={() => setManualFocus(null)}
+        />
+      )}
     </>
   );
 }

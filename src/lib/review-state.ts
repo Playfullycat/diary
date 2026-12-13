@@ -6,41 +6,64 @@ import type { ReviewResult, ReviewView } from './shared';
  * 页面要靠这里知道"还在批改"，而不是把按钮恢复成可点状态。
  */
 
+interface RunningEntry {
+  since: number;
+  token: symbol;
+}
+
+interface FailedEntry {
+  message: string;
+  at: number;
+}
+
 const g = globalThis as unknown as {
-  __reviewRunning?: Map<number, number>;
-  __reviewFailed?: Map<number, string>;
+  __reviewRunning?: Map<number, RunningEntry>;
+  __reviewFailed?: Map<number, FailedEntry>;
 };
 const running = (g.__reviewRunning ??= new Map());
 const failed = (g.__reviewFailed ??= new Map());
 
 // 正常情况下批改结束就会清掉；这个上限只防意外残留
 const STALE_MS = 15 * 60_000;
+const ERROR_TTL_MS = 60_000;
 
 export function isReviewing(entryId: number) {
-  const since = running.get(entryId);
-  if (since === undefined) return false;
-  if (Date.now() - since > STALE_MS) {
+  const entry = running.get(entryId);
+  if (!entry) return false;
+  if (Date.now() - entry.since > STALE_MS) {
     running.delete(entryId);
     return false;
   }
   return true;
 }
 
-export function beginReview(entryId: number) {
-  running.set(entryId, Date.now());
+export function beginReview(entryId: number): symbol {
+  const token = Symbol(`review-${entryId}`);
+  running.set(entryId, { since: Date.now(), token });
   failed.delete(entryId);
+  return token;
 }
 
-export function endReview(entryId: number, error?: string) {
+export function endReview(entryId: number, token: symbol, error?: string) {
+  if (running.get(entryId)?.token === token) running.delete(entryId);
+  if (error) failed.set(entryId, { message: error, at: Date.now() });
+  else failed.delete(entryId);
+}
+
+export function clearReviewState(entryId: number) {
   running.delete(entryId);
-  if (error) failed.set(entryId, error);
+  failed.delete(entryId);
 }
 
-/** 取出上次批改失败的原因，取一次就清掉 */
+/** 读取最近一次批改失败原因（保留短暂 TTL，避免双标签或 StrictMode 误吞错误） */
 export function takeReviewError(entryId: number) {
-  const message = failed.get(entryId) ?? null;
-  failed.delete(entryId);
-  return message;
+  const item = failed.get(entryId);
+  if (!item) return null;
+  if (Date.now() - item.at > ERROR_TTL_MS) {
+    failed.delete(entryId);
+    return null;
+  }
+  return item.message;
 }
 
 export function latestReview(entryId: number): ReviewView | null {

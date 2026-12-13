@@ -1,11 +1,15 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { isAuthed } from '@/lib/auth';
+import { aiAvailability } from '@/lib/settings';
+import WordLookup from './WordLookup';
+import SpeechFeedback from './SpeechFeedback';
 
 export const dynamic = 'force-dynamic';
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   if (!(await isAuthed())) redirect('/login');
+  const ai = aiAvailability();
   return (
     <div className="shell">
       <nav className="nav">
@@ -21,6 +25,8 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         <Link href="/settings" className="link">设置</Link>
       </nav>
       {children}
+      <WordLookup aiMode={ai.mode} aiReady={ai.apiReady} />
+      <SpeechFeedback />
     </div>
   );
 }

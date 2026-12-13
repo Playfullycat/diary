@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useMemo, useState } from 'react';
 import { api, speak, speakable } from '@/lib/client';
+import { openWordCard } from '../WordLookup';
 import { PHRASE_REASON_LABEL, VOCAB_REASON_LABEL, type VocabKind } from '@/lib/shared';
 
 interface Vocab {
@@ -52,6 +53,7 @@ export default function VocabClient({ initial, kind }: { initial: Vocab[]; kind:
   const [filter, setFilter] = useState('all');
   const [form, setForm] = useState(EMPTY);
   const [showForm, setShowForm] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
   const [edit, setEdit] = useState({ meaning: '', example: '', note: '' });
   const [message, setMessage] = useState('');
@@ -67,6 +69,8 @@ export default function VocabClient({ initial, kind }: { initial: Vocab[]; kind:
 
   async function add(e: React.FormEvent) {
     e.preventDefault();
+    if (adding) return;
+    setAdding(true);
     setMessage('');
     try {
       const out = await api<{ vocab: Vocab; existed: boolean }>('/api/vocab', { ...form, kind });
@@ -79,13 +83,15 @@ export default function VocabClient({ initial, kind }: { initial: Vocab[]; kind:
       }
     } catch (err) {
       setMessage((err as Error).message);
+    } finally {
+      setAdding(false);
     }
   }
 
   async function saveEdit(id: number) {
     try {
-      const out = await api<{ vocab: Vocab }>(`/api/vocab/${id}`, edit, 'PUT');
-      setItems((prev) => prev.map((v) => (v.id === id ? out.vocab : v)));
+      const out = await api<{ vocab?: Vocab }>(`/api/vocab/${id}`, edit, 'PUT');
+      if (out.vocab) setItems((prev) => prev.map((v) => (v.id === id ? out.vocab! : v)));
       setEditId(null);
     } catch (err) {
       setMessage((err as Error).message);
@@ -140,7 +146,7 @@ export default function VocabClient({ initial, kind }: { initial: Vocab[]; kind:
               <input type="text" value={form.example} onChange={(e) => setForm({ ...form, example: e.target.value })} />
             </label>
           </div>
-          <button className="primary" type="submit">添加</button>
+          <button className="primary" type="submit" disabled={adding}>{adding ? '添加中…' : '添加'}</button>
         </form>
       )}
 
@@ -166,7 +172,7 @@ export default function VocabClient({ initial, kind }: { initial: Vocab[]; kind:
         {shown.map((v) => (
           <div className="vocab-card" key={v.id}>
             <div className="row">
-              <span className="term">{v.term}</span>
+              <button type="button" className="term term-link" onClick={() => openWordCard(v.term)} title="查看图解">{v.term}</button>
               <span className="muted small">{v.phonetic}</span>
               <span className="spacer" />
               <button className="ghost" onClick={() => speak(speakable(v.term))} aria-label={`朗读 ${v.term}`}>朗读</button>
@@ -189,7 +195,10 @@ export default function VocabClient({ initial, kind }: { initial: Vocab[]; kind:
               </>
             ) : (
               <>
-                <div>{v.meaning || <span className="muted">（还没填意思）</span>} <span className="badge">{t.labels[v.source_type] ?? VOCAB_REASON_LABEL[v.source_type] ?? v.source_type}</span></div>
+                <div>
+                  {v.meaning || <span className="muted">（还没填意思）</span>}{' '}
+                  <span className="badge">{t.labels[v.source_type] ?? VOCAB_REASON_LABEL[v.source_type] ?? PHRASE_REASON_LABEL[v.source_type] ?? v.source_type}</span>
+                </div>
                 {v.example && <div className="ex">{v.example}</div>}
                 {v.note && <div className="small" style={{ marginTop: 4 }}>笔记：{v.note}</div>}
                 {v.source_sentence && (

@@ -4,7 +4,9 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/client';
 import { addDays, type WeekReport, type WeekStats } from '@/lib/practice';
+import { modelDisplayName, type AiMode } from '@/lib/shared';
 import { useBusyRefresh } from '@/lib/use-busy';
+import ManualPromptModal from '../ManualPromptModal';
 
 interface Saved {
   report: WeekReport;
@@ -19,6 +21,7 @@ interface Props {
   isThisWeek: boolean;
   /** 服务器上正在生成这一周的小结 */
   busy: boolean;
+  aiMode: AiMode;
   aiReady: boolean;
 }
 
@@ -33,9 +36,10 @@ function Delta({ now, before, digits = 0, lowerIsBetter = false }: { now: number
   return <span className={`delta ${good ? 'good' : ''}`}>比上周{diff > 0 ? '多' : '少'} {Math.abs(diff).toFixed(digits)}</span>;
 }
 
-export default function WeekReportCard({ stats, previous, saved, isThisWeek, busy, aiReady }: Props) {
+export default function WeekReportCard({ stats, previous, saved, isThisWeek, busy, aiMode, aiReady }: Props) {
   const [report, setReport] = useState(saved);
   const [working, setWorking] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
   const [error, setError] = useState('');
   const waiting = busy || working;
   useBusyRefresh(busy && !working);
@@ -126,16 +130,31 @@ export default function WeekReportCard({ stats, previous, saved, isThisWeek, bus
               </p>
             )}
             <div className="row">
-              <button className={report ? '' : 'primary'} onClick={generate} disabled={waiting || !aiReady}>
-                {waiting ? (<><span className="spinner" />正在写小结…</>) : report ? '重新生成' : '生成 AI 小结'}
-              </button>
+              {aiMode === 'manual' ? (
+                <button className={report ? '' : 'primary'} onClick={() => setManualOpen(true)} disabled={waiting}>
+                  {report ? '重新生成' : '生成 AI 小结'}
+                </button>
+              ) : (
+                <>
+                  <button className={report ? '' : 'primary'} onClick={generate} disabled={waiting || !aiReady}>
+                    {waiting ? (<><span className="spinner" />正在写小结…</>) : report ? '重新生成' : '生成 AI 小结'}
+                  </button>
+                  <button onClick={() => setManualOpen(true)} disabled={waiting}>复制提示词</button>
+                </>
+              )}
               <span className="muted small">
-                {!aiReady ? (
-                  <>还没有配置 AI，<Link href="/settings">去设置</Link></>
-                ) : waiting ? (
+                {waiting ? (
                   '通常需要 10–30 秒，可以先去别的页面。'
                 ) : report ? (
-                  `生成于 ${new Date(report.created_at).toLocaleString('zh-CN')}${isThisWeek ? '，这周又写了新日记可以重新生成' : ''}`
+                  <span suppressHydrationWarning>
+                    生成于 {new Date(report.created_at).toLocaleString('zh-CN')}
+                    {report.model ? ` · ${modelDisplayName(report.model)}` : ''}
+                    {isThisWeek ? '，这周又写了新日记可以重新生成' : ''}
+                  </span>
+                ) : aiMode === 'manual' ? (
+                  '手动模式：复制提示词给外部 AI 写小结，再粘贴回复导入。'
+                ) : !aiReady ? (
+                  <>还没有配置 API 密钥，可直接点「复制提示词」或<Link href="/settings">去设置</Link></>
                 ) : (
                   '会调用一次 AI。'
                 )}
@@ -143,6 +162,17 @@ export default function WeekReportCard({ stats, previous, saved, isThisWeek, bus
             </div>
           </div>
         </>
+      )}
+      {manualOpen && (
+        <ManualPromptModal
+          title="周报小结 · 复制提示词"
+          loadPrompt={async () => (await api<{ prompt: string }>('/api/reports', { week: stats.start, manual: 'prompt' })).prompt}
+          onImport={async (reply) => {
+            const out = await api<{ report: Saved }>('/api/reports', { week: stats.start, manual: 'import', reply });
+            setReport(out.report);
+          }}
+          onClose={() => setManualOpen(false)}
+        />
       )}
     </div>
   );

@@ -2,7 +2,7 @@ import { isBusy } from '@/lib/busy';
 import { all } from '@/lib/db';
 import { EXERCISE_KEY, recentExercises } from '@/lib/exercises';
 import { groupMistakes, loadMistakes } from '@/lib/mistakes';
-import { getSetting } from '@/lib/settings';
+import { aiAvailability } from '@/lib/settings';
 import PracticeClient from './PracticeClient';
 
 export default function PracticePage() {
@@ -22,13 +22,16 @@ export default function PracticePage() {
     state: e.answers === null ? ('new' as const) : /[A-Za-z]/.test(e.answers) ? ('done' as const) : ('ready' as const),
   }));
 
+  const ai = aiAvailability();
+
   return (
     <PracticeClient
       groups={groups}
       exercises={recentExercises()}
       entries={entries}
       busy={isBusy(EXERCISE_KEY)}
-      aiReady={!!getSetting('ai_api_key')}
+      aiMode={ai.mode}
+      aiReady={ai.apiReady}
     />
   );
 }

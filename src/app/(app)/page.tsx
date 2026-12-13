@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import { backupHealth } from '@/lib/backup';
 import { all, get, localDate, nowIso } from '@/lib/db';
-import { getSetting } from '@/lib/settings';
+import { aiAvailability } from '@/lib/settings';
 import { countWords } from '@/lib/shared';
 import { topicFor } from '@/lib/topics';
 import NewEntryButton from './NewEntryButton';
@@ -35,15 +35,15 @@ export default function Home() {
   const days = [...dayMap.values()];
   const streak = streaks(days.map((d) => d.date), today);
   const health = backupHealth();
-  const aiReady = !!getSetting('ai_api_key');
+  const ai = aiAvailability();
   const topic = topicFor(today);
   const wroteToday = entries.some((e) => e.date === today);
 
   return (
     <>
-      {!aiReady && (
+      {ai.mode === 'api' && !ai.hasKey && (
         <div className="banner info">
-          还没有配置 AI，现在可以写日记，但不能批改。<Link href="/settings">去设置</Link>
+          还没有配置 AI 密钥。可以在<Link href="/settings">设置</Link>里填密钥或切到「手动复制提示词」模式，现在也可以直接点「复制提示词」用外部 AI。
         </div>
       )}
       {health.warning && (

@@ -1,8 +1,10 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { api } from '@/lib/client';
 import { addPasskey, passkeySupported, type PasskeyView } from '@/lib/passkey-client';
+import SpeechSettings from './SpeechSettings';
 import { AI_PRESETS, LEVELS, levelLabel, type LevelInfo } from '@/lib/shared';
 
 interface Log {
@@ -50,14 +52,18 @@ const time = (t: string | null) => (t ? new Date(t).toLocaleString('zh-CN') : '�
 const kb = (n: number) => (n > 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
 export default function SettingsClient({ initial, level, initialLogs, initialHealth, initialPasskeys }: Props) {
-  const str = (k: string) => String(initial[k] ?? '');
+  const router = useRouter();
+  const str = (k: string, src = initial) => String(src[k] ?? '');
   const [ai, setAi] = useState({
+    ai_mode: str('ai_mode') === 'manual' ? 'manual' : 'api',
     ai_preset: str('ai_preset'),
     ai_protocol: str('ai_protocol'),
     ai_base_url: str('ai_base_url'),
     ai_model: str('ai_model'),
     ai_api_key: '',
   });
+  const [savedProtocol, setSavedProtocol] = useState(str('ai_protocol'));
+  const [speechInitial, setSpeechInitial] = useState(initial);
   const [hasKey, setHasKey] = useState(!!initial.has_ai_api_key);
   const [lv, setLv] = useState({ level: str('level') || 'A2', level_mode: str('level_mode') || 'auto' });
   const [bk, setBk] = useState({
@@ -112,11 +118,42 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
     setAi((a) => ({ ...a, ai_preset: p.id, ai_protocol: p.protocol, ai_base_url: p.baseUrl, ai_model: p.model }));
   }
 
+  function applyServerSettings(s: Record<string, string | boolean>) {
+    setAi({
+      ai_mode: str('ai_mode', s) === 'manual' ? 'manual' : 'api',
+      ai_preset: str('ai_preset', s),
+      ai_protocol: str('ai_protocol', s),
+      ai_base_url: str('ai_base_url', s),
+      ai_model: str('ai_model', s),
+      ai_api_key: '',
+    });
+    setSavedProtocol(str('ai_protocol', s));
+    setSpeechInitial(s);
+    setHasKey(!!s.has_ai_api_key);
+    setLv({ level: str('level', s) || 'A2', level_mode: str('level_mode', s) || 'auto' });
+    const keepDaysVal = str('backup_keep_days', s) || '31';
+    setBk({
+      backup_enabled: str('backup_enabled', s) || '1',
+      backup_hour: str('backup_hour', s) || '3',
+      backup_keep_days: keepDaysVal,
+      webdav_url: str('webdav_url', s),
+      webdav_user: str('webdav_user', s),
+      webdav_pass: '',
+      backup_password: '',
+    });
+    setKeepCustom(!KEEP_PRESETS.includes(keepDaysVal));
+    setHasDavPass(!!s.has_webdav_pass);
+    setHasBkPass(!!s.has_backup_password);
+    setDavSaved(!!str('webdav_url', s));
+  }
+
   const saveAi = () =>
     act('ai', 'saveAi', async () => {
-      await api('/api/settings', { action: 'save', values: ai });
-      if (ai.ai_api_key) setHasKey(true);
-      setAi((a) => ({ ...a, ai_api_key: '' }));
+      const out = await api<{ settings: Record<string, string | boolean> }>('/api/settings', { action: 'save', values: ai });
+      setHasKey(!!out.settings.has_ai_api_key);
+      setSavedProtocol(String(out.settings.ai_protocol ?? ''));
+      setAi((a) => ({ ...a, ai_mode: out.settings.ai_mode === 'manual' ? 'manual' : 'api', ai_api_key: '' }));
+      router.refresh();
       return 'AI 设置已保存。';
     });
 
@@ -131,11 +168,21 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
 
   const saveBackup = () =>
     act('backup', 'saveBackup', async () => {
-      await api('/api/settings', { action: 'save', values: bk });
-      if (bk.webdav_pass) setHasDavPass(true);
-      if (bk.backup_password) setHasBkPass(true);
-      setBk((b) => ({ ...b, webdav_pass: '', backup_password: '' }));
-      setDavSaved(!!bk.webdav_url.trim());
+      const out = await api<{ settings: Record<string, string | boolean> }>('/api/settings', { action: 'save', values: bk });
+      const hasUrl = !!String(out.settings.webdav_url ?? '').trim();
+      setHasDavPass(!!out.settings.has_webdav_pass);
+      setHasBkPass(!!out.settings.has_backup_password);
+      setBk((b) => ({
+        ...b,
+        backup_hour: String(out.settings.backup_hour ?? b.backup_hour),
+        backup_keep_days: String(out.settings.backup_keep_days ?? b.backup_keep_days),
+        webdav_url: String(out.settings.webdav_url ?? ''),
+        webdav_user: String(out.settings.webdav_user ?? ''),
+        webdav_pass: '',
+        backup_password: '',
+      }));
+      setDavSaved(hasUrl);
+      setHealth((h) => ({ ...h, remoteConfigured: hasUrl }));
       setRemote(null);
       return '备份设置已保存。';
     });
@@ -153,8 +200,15 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
     act('remote', 'restoreRemote', async () => {
       const which = name ? `网盘备份 ${name}` : '网盘里最新的一份备份';
       if (!confirm(`恢复会用${which}覆盖现在所有的日记、批改、生词本和练习记录。确定继续吗？`)) throw new Error('已取消');
-      const out = await api<{ message: string }>('/api/backup', { action: 'restoreRemote', name, password: restorePw });
-      return out.message + ' 刷新页面后可以看到恢复的内容。';
+      const out = await api<{ message: string; settings?: Record<string, string | boolean>; logs?: Log[]; health?: Health }>(
+        '/api/backup',
+        { action: 'restoreRemote', name, password: restorePw },
+      );
+      if (out.settings) applyServerSettings(out.settings);
+      if (out.logs) setLogs(out.logs);
+      if (out.health) setHealth(out.health);
+      router.refresh();
+      return out.message;
     });
 
   const clearBkPass = () =>
@@ -184,8 +238,12 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
       const form = new FormData();
       form.append('file', file);
       form.append('password', restorePw);
-      const out = await api<{ message: string }>('/api/backup', form);
+      const out = await api<{ message: string; settings?: Record<string, string | boolean>; logs?: Log[]; health?: Health }>('/api/backup', form);
       if (fileRef.current) fileRef.current.value = '';
+      if (out.settings) applyServerSettings(out.settings);
+      if (out.logs) setLogs(out.logs);
+      if (out.health) setHealth(out.health);
+      router.refresh();
       return out.message;
     });
 
@@ -211,10 +269,12 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
       return out.message;
     });
 
-  async function logout() {
-    await api('/api/auth', { action: 'logout' });
-    window.location.href = '/login';
-  }
+  const logout = () =>
+    act('password', 'logout', async () => {
+      await api('/api/auth', { action: 'logout' });
+      window.location.href = '/login';
+      return '正在退出…';
+    });
 
   return (
     <>
@@ -222,33 +282,47 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
 
       <section className="card">
         <h2>AI 模型</h2>
-        <div className="grid2">
-          <label className="field"><span>服务商</span>
-            <select value={ai.ai_preset} onChange={(e) => choosePreset(e.target.value)}>
-              {AI_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
-          </label>
-          <label className="field"><span>接口协议</span>
-            <select value={ai.ai_protocol} onChange={(e) => setAi({ ...ai, ai_protocol: e.target.value })}>
-              <option value="openai">OpenAI 兼容（大多数厂商和中转）</option>
-              <option value="anthropic">Anthropic 原生</option>
-              <option value="gemini">Gemini 原生</option>
-            </select>
-          </label>
-          <label className="field"><span>接口地址{ai.ai_protocol === 'openai' ? '（通常以 /v1 结尾）' : ''}</span>
-            <input type="text" value={ai.ai_base_url} onChange={(e) => setAi({ ...ai, ai_base_url: e.target.value })} placeholder="https://你的中转地址/v1" />
-          </label>
-          <label className="field"><span>模型名称</span>
-            <input type="text" value={ai.ai_model} onChange={(e) => setAi({ ...ai, ai_model: e.target.value })} placeholder={preset.hint} />
-          </label>
-        </div>
-        <label className="field"><span>API 密钥{hasKey ? '（已保存，留空表示不修改）' : ''}</span>
-          <input type="password" value={ai.ai_api_key} onChange={(e) => setAi({ ...ai, ai_api_key: e.target.value })} autoComplete="off" placeholder={hasKey ? '••••••••' : '粘贴你的密钥'} />
+        <label className="field"><span>使用方式</span>
+          <select value={ai.ai_mode} onChange={(e) => setAi({ ...ai, ai_mode: e.target.value })}>
+            <option value="api">自动调用 API</option>
+            <option value="manual">手动复制提示词（无需 API 密钥）</option>
+          </select>
         </label>
-        <p className="muted small">密钥只保存在你自己的服务器上，不会出现在备份文件里。用中转时选对应的协议，再把接口地址换成中转地址。</p>
+        {ai.ai_mode === 'manual' ? (
+          <p className="muted small">
+            手动模式下不需要填写 API 密钥：批改日记、回译练习、出练习题、生成周报和查词时，点击按钮即可复制提示词发给任意外部 AI 或 Agent，再把回复粘贴回来导入。已保存的密钥不会被清除，随时可以切回 API 模式。
+          </p>
+        ) : (
+          <>
+            <div className="grid2">
+              <label className="field"><span>服务商</span>
+                <select value={ai.ai_preset} onChange={(e) => choosePreset(e.target.value)}>
+                  {AI_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+              <label className="field"><span>接口协议</span>
+                <select value={ai.ai_protocol} onChange={(e) => setAi({ ...ai, ai_protocol: e.target.value })}>
+                  <option value="openai">OpenAI 兼容（大多数厂商和中转）</option>
+                  <option value="anthropic">Anthropic 原生</option>
+                  <option value="gemini">Gemini 原生</option>
+                </select>
+              </label>
+              <label className="field"><span>接口地址{ai.ai_protocol === 'openai' ? '（通常以 /v1 结尾）' : ''}</span>
+                <input type="text" value={ai.ai_base_url} onChange={(e) => setAi({ ...ai, ai_base_url: e.target.value })} placeholder="https://你的中转地址/v1" />
+              </label>
+              <label className="field"><span>模型名称</span>
+                <input type="text" value={ai.ai_model} onChange={(e) => setAi({ ...ai, ai_model: e.target.value })} placeholder={preset.hint} />
+              </label>
+            </div>
+            <label className="field"><span>API 密钥{hasKey ? '（已保存，留空表示不修改）' : ''}</span>
+              <input type="password" value={ai.ai_api_key} onChange={(e) => setAi({ ...ai, ai_api_key: e.target.value })} autoComplete="off" placeholder={hasKey ? '••••••••' : '粘贴你的密钥'} />
+            </label>
+            <p className="muted small">密钥只保存在你自己的服务器上，不会出现在备份文件里。用中转时选对应的协议，再把接口地址换成中转地址。自动模式下也随时可以点「复制提示词」改用外部 AI。</p>
+          </>
+        )}
         <div className="row">
           <button className="primary" onClick={saveAi} disabled={!!busy}>保存</button>
-          <button onClick={testAi} disabled={!!busy}>{busy === 'testAi' ? '测试中…' : '测试连接'}</button>
+          {ai.ai_mode === 'api' && <button onClick={testAi} disabled={!!busy}>{busy === 'testAi' ? '测试中…' : '测试连接'}</button>}
         </div>
         <Notice msg={msg.ai ?? null} />
       </section>
@@ -278,12 +352,14 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
         <Notice msg={msg.level ?? null} />
       </section>
 
+      <SpeechSettings initial={speechInitial} aiProtocol={savedProtocol} />
+
       <section className="card" id="backup">
         <h2>备份</h2>
         {health.warning && <div className="banner warn" role="alert">{health.warning}</div>}
         <p className="small">
-          上次本地备份：<strong>{time(health.lastOk)}</strong>
-          　上次上传网盘：<strong>{health.remoteConfigured ? time(health.lastRemoteOk) : '未配置网盘'}</strong>
+          上次本地备份：<strong suppressHydrationWarning>{time(health.lastOk)}</strong>
+          　上次上传网盘：<strong suppressHydrationWarning>{health.remoteConfigured ? time(health.lastRemoteOk) : '未配置网盘'}</strong>
         </p>
         <div className="grid2">
           <label className="field"><span>每日自动备份</span>
@@ -355,7 +431,7 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
               <tbody>
                 {logs.map((l) => (
                   <tr key={l.id}>
-                    <td>{time(l.created_at)}</td>
+                    <td suppressHydrationWarning>{time(l.created_at)}</td>
                     <td>{l.ok ? '成功' : '失败'}</td>
                     <td>{l.remote === 'ok' ? '成功' : l.remote === 'failed' ? '失败' : '—'}</td>
                     <td>{l.size ? kb(l.size) : '—'}</td>
@@ -422,7 +498,7 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
               <li key={p.id}>
                 <div>
                   <strong>{p.name}</strong>
-                  <div className="muted small">
+                  <div className="muted small" suppressHydrationWarning>
                     {p.host} · 添加于 {time(p.created_at)} · {p.last_used_at ? `上次使用 ${time(p.last_used_at)}` : '还没用过'}
                   </div>
                 </div>
@@ -457,7 +533,7 @@ export default function SettingsClient({ initial, level, initialLogs, initialHea
         <div className="row">
           <button className="primary" onClick={changePw} disabled={!!busy}>修改密码</button>
           <span className="spacer" />
-          <button onClick={logout}>退出登录</button>
+          <button onClick={logout} disabled={!!busy}>退出登录</button>
         </div>
         <Notice msg={msg.password ?? null} />
       </section>
