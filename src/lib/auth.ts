@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { cookies } from 'next/headers';
+import { cookies, headers } from 'next/headers';
 import { NextResponse } from 'next/server';
 import { getSetting, setSetting } from './settings';
 
@@ -33,21 +33,36 @@ function secret() {
   return s;
 }
 
-function sign(payload: string) {
+export function rotateSessionSecret() {
+  const s = crypto.randomBytes(32).toString('hex');
+  setSetting('session_secret', s);
+  return s;
+}
+
+export function signPayload(payload: string) {
   return crypto.createHmac('sha256', secret()).update(payload).digest('hex');
+}
+
+export function verifySignedPayload(payload: string, sig: string) {
+  const expected = signPayload(payload);
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 export function createToken() {
   const exp = String(Date.now() + MAX_AGE * 1000);
-  return `${exp}.${sign(exp)}`;
+  return `${exp}.${signPayload(exp)}`;
 }
 
 function validToken(token: string | undefined) {
   if (!token) return false;
-  const [exp, sig] = token.split('.');
-  if (!exp || !sig || Number(exp) < Date.now()) return false;
-  const expected = sign(exp);
-  return sig.length === expected.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [exp, sig] = parts;
+  const expNum = Number(exp);
+  if (!exp || !sig || !Number.isFinite(expNum) || expNum < Date.now()) return false;
+  return verifySignedPayload(exp, sig);
 }
 
 export async function isAuthed() {
@@ -56,27 +71,65 @@ export async function isAuthed() {
   return validToken(jar.get(COOKIE)?.value);
 }
 
-/** API 路由用：未登录时返回 401 响应，已登录返回 null */
-export async function guard() {
+/** 防止跨站或同主域跨子域的 CSRF 简单请求 */
+export async function sameOriginGuard(req?: Request) {
+  const h = req ? req.headers : await headers();
+  const sfs = h.get('sec-fetch-site')?.toLowerCase();
+  if (sfs && sfs !== 'same-origin' && sfs !== 'none') {
+    return NextResponse.json({ error: '禁止跨站请求' }, { status: 403 });
+  }
+  const ct = (h.get('content-type') ?? '').toLowerCase().split(';')[0].trim();
+  if (ct === 'text/plain' || ct === 'application/x-www-form-urlencoded') {
+    return NextResponse.json({ error: '不支持的请求格式' }, { status: 403 });
+  }
+  const origin = h.get('origin');
+  if (origin) {
+    let originHost = '';
+    try {
+      const u = new URL(origin);
+      if (u.origin === 'null' || !u.host) return NextResponse.json({ error: '禁止跨站请求' }, { status: 403 });
+      originHost = u.host.toLowerCase();
+    } catch {
+      return NextResponse.json({ error: '禁止跨站请求' }, { status: 403 });
+    }
+    const host = (h.get('x-forwarded-host') ?? h.get('host') ?? '').split(',')[0].trim().toLowerCase();
+    const isInternalHost = /^(localhost|127\.0\.0\.1|\[::1\]|diary)(:\d+)?$/.test(host);
+    const isLocalOrigin = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(originHost);
+    if (host && originHost !== host && !(isInternalHost && !isLocalOrigin)) {
+      return NextResponse.json({ error: '禁止跨站请求' }, { status: 403 });
+    }
+  }
+  return null;
+}
+
+/** API 路由用：未登录时返回 401，跨站请求返回 403，通过返回 null */
+export async function guard(req?: Request) {
+  const csrf = await sameOriginGuard(req);
+  if (csrf) return csrf;
   if (await isAuthed()) return null;
   return NextResponse.json({ error: '未登录' }, { status: 401 });
 }
 
+export function isHttps(req: Request) {
+  const proto = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  return proto === 'https' || new URL(req.url).protocol === 'https:';
+}
+
 export function sessionCookie(req: Request, token: string) {
-  const https = req.headers.get('x-forwarded-proto') === 'https' || new URL(req.url).protocol === 'https:';
   return {
     name: COOKIE,
     value: token,
     httpOnly: true,
     sameSite: 'lax' as const,
-    secure: https,
+    secure: isHttps(req),
     path: '/',
     maxAge: token ? MAX_AGE : 0,
   };
 }
 
 // 简单的防暴力破解：连续输错 5 次锁 5 分钟
-const fails = { count: 0, lockedUntil: 0 };
+const g = globalThis as unknown as { __diaryLoginFails?: { count: number; lockedUntil: number } };
+const fails = (g.__diaryLoginFails ??= { count: 0, lockedUntil: 0 });
 
 export function loginLocked() {
   return Date.now() < fails.lockedUntil;

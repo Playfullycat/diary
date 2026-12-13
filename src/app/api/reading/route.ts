@@ -5,9 +5,10 @@ import { nowIso, run } from '@/lib/db';
 
 /** 标记一本书的阅读状态；status 为空表示取消标记 */
 export async function PUT(req: Request) {
-  const denied = await guard();
+  const denied = await guard(req);
   if (denied) return denied;
-  const body = await req.json().catch(() => ({}));
+  const raw = await req.json().catch(() => null);
+  const body = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const id = String(body.id ?? '');
   if (!BOOKS.some((b) => b.id === id)) return NextResponse.json({ error: '书单里没有这本书' }, { status: 400 });
   if (!body.status) {

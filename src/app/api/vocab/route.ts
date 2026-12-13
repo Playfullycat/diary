@@ -5,10 +5,11 @@ import { get, nowIso, run, type Vocab } from '@/lib/db';
 const s = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 
 export async function POST(req: Request) {
-  const denied = await guard();
+  const denied = await guard(req);
   if (denied) return denied;
-  const body = await req.json().catch(() => ({}));
-  const term = s(body.term);
+  const raw = await req.json().catch(() => null);
+  const body = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const term = s(body.term).replace(/\s+/g, ' ');
   if (!term) return NextResponse.json({ error: '请填写内容' }, { status: 400 });
   const key = term.toLowerCase();
 
@@ -25,7 +26,7 @@ export async function POST(req: Request) {
     s(body.example),
     s(body.source_sentence),
     s(body.source_type) || 'manual',
-    Number.isInteger(body.entry_id) ? body.entry_id : null,
+    typeof body.entry_id === 'number' && Number.isInteger(body.entry_id) ? body.entry_id : null,
     nowIso(),
     body.kind === 'phrase' ? 'phrase' : 'word',
   );

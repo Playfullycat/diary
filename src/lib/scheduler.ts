@@ -7,7 +7,9 @@ const g = globalThis as unknown as { __diaryScheduler?: boolean };
 async function tick() {
   try {
     if (getSetting('backup_enabled') === '0') return;
-    const hour = Number(getSetting('backup_hour')) || 0;
+    const rawHour = getSetting('backup_hour');
+    const parsed = rawHour === '' ? 3 : Number(rawHour);
+    const hour = Number.isInteger(parsed) && parsed >= 0 && parsed <= 23 ? parsed : 3;
     const now = new Date();
     if (now.getHours() < hour) return;
     if (!get('SELECT id FROM entries LIMIT 1')) return;

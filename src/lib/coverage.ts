@@ -1,4 +1,4 @@
-import type { Issue } from './shared';
+import { locateIssueSpan, type Issue } from './shared';
 
 /**
  * 兜底：模型有时会在修改版里悄悄改掉一处，却不给对应的问题卡片。
@@ -11,7 +11,7 @@ interface Tok {
   end: number;
 }
 
-const TOKEN = /[A-Za-z0-9']+|[一-鿿]+|[^\sA-Za-z0-9'一-鿿]/g;
+const TOKEN = /[A-Za-z0-9'’]+|[一-鿿]+|[^\sA-Za-z0-9'’一-鿿]/g;
 const MAX_TOKENS = 2500;
 const MAX_ADDED = 20;
 const MAX_SPAN = 60;
@@ -61,8 +61,12 @@ function describe(original: string, corrected: string): Pick<Issue, 'type' | 'ca
     };
   if (!/[A-Za-z0-9一-鿿]/.test(original + corrected))
     return { type: 'punctuation', category: '标点', explanation: '修改版调整了这里的标点。' };
-  if (/^[一-鿿s]+$/.test(original))
-    return { type: 'chinese', category: '中文替代', explanation: `这个中文词在修改版里换成了 ${corrected}。` };
+  if (/^[一-鿿\s]+$/.test(original))
+    return {
+      type: 'chinese',
+      category: '中文替代',
+      explanation: corrected ? `这个中文词在修改版里换成了 ${corrected}。` : '修改版删掉了这个多余的中文词。',
+    };
   return {
     type: 'grammar',
     category: '',
@@ -81,12 +85,11 @@ export function fillMissingIssues(original: string, corrected: string, issues: I
   let cursor = 0;
   let lastPos = 0;
   for (const issue of issues) {
-    let at = original.indexOf(issue.original, cursor);
-    if (at < 0) at = original.indexOf(issue.original);
-    if (at >= 0) {
-      covered.push({ start: at, end: at + issue.original.length });
-      cursor = Math.max(cursor, at + issue.original.length);
-      lastPos = at;
+    const span = locateIssueSpan(original, issue.original, cursor, covered);
+    if (span) {
+      covered.push(span);
+      cursor = Math.max(cursor, span.end);
+      lastPos = span.start;
     }
     placed.push({ pos: lastPos, issue });
   }
@@ -94,14 +97,37 @@ export function fillMissingIssues(original: string, corrected: string, issues: I
   const added: { pos: number; issue: Issue }[] = [];
   for (const h of hunks(a, b)) {
     let { a0, a1, b0, b1 } = h;
-    // 实际改动的部分（不含下面为了定位补上的前一个词），用来判断是哪类改动
+    // 实际改动的部分（不含下面为了定位补上的相邻词），用来判断是哪类改动
     const rawFrom = a.slice(a0, a1).map((t) => t.s).join(' ');
     const rawTo = b.slice(b0, b1).map((t) => t.s).join(' ');
-    // 纯插入或纯删除：带上前一个词，才有东西可以高亮、可以对照
+    // 纯插入或纯删除：带上一个相邻词，才有东西可以高亮、可以对照
     if (a0 === a1 || b0 === b1) {
-      if (a0 === 0 || b0 === 0) continue;
-      a0--;
-      b0--;
+      if (a0 > 0 && b0 > 0) {
+        a0--;
+        b0--;
+      } else if (a1 < a.length && b1 < b.length) {
+        a1++;
+        b1++;
+      } else {
+        continue;
+      }
+    }
+    // 如果截取到的片段在原文前面重复出现，尝试多带 1–2 个上下文词避免高亮错位
+    for (let pad = 0; pad < 2; pad++) {
+      const start = a[a0].start;
+      const end = a[a1 - 1].end;
+      if (end - start >= MAX_SPAN) break;
+      const candidate = original.slice(start, end);
+      if (original.indexOf(candidate) === start) break;
+      if (a0 > 0 && b0 > 0 && a[a1 - 1].end - a[a0 - 1].start <= MAX_SPAN) {
+        a0--;
+        b0--;
+      } else if (a1 < a.length && b1 < b.length && a[a1].end - a[a0].start <= MAX_SPAN) {
+        a1++;
+        b1++;
+      } else {
+        break;
+      }
     }
     const start = a[a0].start;
     const end = a[a1 - 1].end;
@@ -110,6 +136,7 @@ export function fillMissingIssues(original: string, corrected: string, issues: I
     const from = original.slice(start, end);
     const to = corrected.slice(b[b0].start, b[b1 - 1].end);
     if (from === to) continue;
+    covered.push({ start, end });
     added.push({ pos: start, issue: { original: from, corrected: to, severity: 'must', ...describe(rawFrom, rawTo) } });
   }
 

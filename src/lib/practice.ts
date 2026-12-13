@@ -52,6 +52,7 @@ export interface ExerciseView {
 
 function norm(s: string) {
   return s
+    .trim()
     .toLowerCase()
     .replace(/[’‘]/g, "'")
     .replace(/[.,!?;:]+$/g, '')
@@ -69,12 +70,31 @@ export function scoreOf(questions: Question[], answers: string[]) {
   return questions.filter((q, i) => isCorrect(q, answers[i])).length;
 }
 
-/** 把英文段落拆成句子 */
+const ALWAYS_MERGE_ABBR = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|e\.g|i\.e|No|Fig)\.$/i;
+const CONTINUING_ABBR = /(?:\b(?:a\.m|p\.m|etc)|(?:^|[\s(])(?:[A-Za-z]\.){2,}[A-Za-z]?)\.$/i;
+
+/** 把英文段落拆成句子（用 Intl.Segmenter 并合并 Mr. / p.m. / U.S. 等常见缩写误拆） */
 export function splitSentences(text: string) {
+  const seg = typeof Intl !== 'undefined' && 'Segmenter' in Intl
+    ? new Intl.Segmenter('en', { granularity: 'sentence' })
+    : null;
   return text
     .split(/\n+/)
-    .flatMap((line) => line.match(/[^.!?]+(?:[.!?]+["')\]]*|$)/g) ?? [])
-    .map((s) => s.trim())
+    .flatMap((line) => {
+      const raw = seg
+        ? Array.from(seg.segment(line), (x) => x.segment.trim()).filter(Boolean)
+        : (line.match(/[^.!?]+(?:[.!?]+["'”’)\]]*|$)/g) ?? []).map((s) => s.trim()).filter(Boolean);
+      const merged: string[] = [];
+      for (const piece of raw) {
+        const prev = merged[merged.length - 1];
+        if (prev && (ALWAYS_MERGE_ABBR.test(prev) || (CONTINUING_ABBR.test(prev) && /^[a-z0-9]/.test(piece)))) {
+          merged[merged.length - 1] = `${prev} ${piece}`;
+        } else {
+          merged.push(piece);
+        }
+      }
+      return merged;
+    })
     .filter((s) => /[A-Za-z]/.test(s));
 }
 
@@ -88,7 +108,10 @@ export interface DiffToken {
 export function diffWords(mine: string, ref: string): { mine: DiffToken[]; ref: DiffToken[] } {
   const a = mine.split(/\s+/).filter(Boolean);
   const b = ref.split(/\s+/).filter(Boolean);
-  const key = (w: string) => w.toLowerCase().replace(/[’‘]/g, "'").replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, '');
+  const key = (w: string) => {
+    const clean = w.toLowerCase().replace(/[’‘]/g, "'").replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, '');
+    return clean || w.toLowerCase();
+  };
   const ka = a.map(key);
   const kb = b.map(key);
   const w = b.length + 1;

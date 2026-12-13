@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { BOOKS, BOOK_KIND_LABEL, READING_STATUSES, READING_STATUS_LABEL, type Book, type ReadingStatus } from '@/lib/books';
 import { api } from '@/lib/client';
 import { LEVELS, levelLabel, type LevelInfo } from '@/lib/shared';
@@ -14,6 +14,7 @@ export default function ReadingClient({ level, initialMarks }: { level: LevelInf
   const [marks, setMarks] = useState(initialMarks);
   const [tab, setTab] = useState<Tab>('fit');
   const [error, setError] = useState('');
+  const seqRef = useRef<Record<string, number>>({});
 
   const at = Math.max(0, CODES.indexOf(level.effective));
   const easier = at > 0 ? CODES[at - 1] : null;
@@ -41,8 +42,10 @@ export default function ReadingClient({ level, initialMarks }: { level: LevelInf
   }, [current.id, at, easier, harder, marks]);
 
   async function mark(book: Book, status: ReadingStatus) {
-    const next = marks[book.id] === status ? null : status;
-    const before = marks;
+    const prevStatus = marks[book.id];
+    const next = prevStatus === status ? null : status;
+    const seq = (seqRef.current[book.id] ?? 0) + 1;
+    seqRef.current[book.id] = seq;
     setError('');
     setMarks((prev) => {
       const copy = { ...prev };
@@ -53,7 +56,14 @@ export default function ReadingClient({ level, initialMarks }: { level: LevelInf
     try {
       await api('/api/reading', { id: book.id, status: next }, 'PUT');
     } catch (e) {
-      setMarks(before);
+      if (seqRef.current[book.id] === seq) {
+        setMarks((prev) => {
+          const copy = { ...prev };
+          if (prevStatus) copy[book.id] = prevStatus;
+          else delete copy[book.id];
+          return copy;
+        });
+      }
       setError((e as Error).message);
     }
   }

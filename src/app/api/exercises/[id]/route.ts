@@ -8,10 +8,12 @@ type Ctx = { params: Promise<{ id: string }> };
 
 /** 交卷：保存答案并算分 */
 export async function PUT(req: Request, ctx: Ctx) {
-  const denied = await guard();
+  const denied = await guard(req);
   if (denied) return denied;
   const id = Number((await ctx.params).id);
-  const body = await req.json().catch(() => ({}));
+  if (!Number.isInteger(id) || id <= 0) return NextResponse.json({ error: '无效的练习编号' }, { status: 400 });
+  const rawBody = await req.json().catch(() => null);
+  const body = rawBody && typeof rawBody === 'object' ? (rawBody as Record<string, unknown>) : {};
   const ex = getExercise(id);
   if (!ex) return NextResponse.json({ error: '这组练习不存在' }, { status: 404 });
   const raw = Array.isArray(body.answers) ? body.answers : [];
@@ -20,9 +22,11 @@ export async function PUT(req: Request, ctx: Ctx) {
   return NextResponse.json({ exercise: getExercise(id) });
 }
 
-export async function DELETE(_req: Request, ctx: Ctx) {
-  const denied = await guard();
+export async function DELETE(req: Request, ctx: Ctx) {
+  const denied = await guard(req);
   if (denied) return denied;
-  run('DELETE FROM exercises WHERE id = ?', Number((await ctx.params).id));
+  const id = Number((await ctx.params).id);
+  if (!Number.isInteger(id) || id <= 0) return NextResponse.json({ error: '无效的练习编号' }, { status: 400 });
+  run('DELETE FROM exercises WHERE id = ?', id);
   return NextResponse.json({ ok: true });
 }

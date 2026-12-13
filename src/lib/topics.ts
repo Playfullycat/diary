@@ -26,5 +26,6 @@ export const TOPICS: { en: string; zh: string; hints: string[] }[] = [
 
 export function topicFor(date: string) {
   const day = Math.floor(new Date(date + 'T00:00:00Z').getTime() / 86400000);
+  if (!Number.isFinite(day)) return TOPICS[0];
   return TOPICS[((day % TOPICS.length) + TOPICS.length) % TOPICS.length];
 }

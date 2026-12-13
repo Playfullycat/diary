@@ -9,7 +9,31 @@ export interface Dav {
 export class DavError extends Error {}
 
 function dirUrl(d: Dav) {
-  return d.url.replace(/\/+$/, '') + '/';
+  let u: URL;
+  try {
+    u = new URL(d.url.trim());
+  } catch {
+    throw new DavError('WebDAV 地址格式不对，请填写完整的 http:// 或 https:// 地址');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new DavError('WebDAV 地址必须以 http:// 或 https:// 开头');
+  }
+  u.search = '';
+  u.hash = '';
+  u.pathname = u.pathname.replace(/\/+$/, '') + '/';
+  return u.href;
+}
+
+function decodeXml(s: string) {
+  return s.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (_, entity: string) => {
+    if (entity === 'amp') return '&';
+    if (entity === 'lt') return '<';
+    if (entity === 'gt') return '>';
+    if (entity === 'quot') return '"';
+    if (entity === 'apos') return "'";
+    const code = entity.startsWith('#x') ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
+    return Number.isFinite(code) ? String.fromCodePoint(code) : `&${entity};`;
+  });
 }
 
 async function request(d: Dav, method: string, url: string, init: { headers?: Record<string, string>; body?: BodyInit } = {}) {
@@ -44,6 +68,9 @@ export async function ensureDir(d: Dav) {
   if (probe.status === 207 || probe.status === 200) return;
   if (probe.status === 401 || probe.status === 403) throw new DavError(explain(probe.status));
   const segs = target.pathname.split('/').filter(Boolean);
+  if ((probe.status !== 404 && probe.status !== 409) || segs.length === 0) {
+    throw new DavError(`访问备份目录失败：${explain(probe.status)}`);
+  }
   let last = 0;
   for (let i = 1; i <= segs.length; i++) {
     const u = new URL(target.href);
@@ -60,22 +87,29 @@ export interface DavFile {
 }
 
 export async function list(d: Dav): Promise<DavFile[]> {
-  const res = await request(d, 'PROPFIND', dirUrl(d), { headers: { depth: '1' } });
+  const base = dirUrl(d);
+  const res = await request(d, 'PROPFIND', base, { headers: { depth: '1' } });
   if (res.status !== 207 && res.status !== 200) throw new DavError(`读取备份目录失败：${explain(res.status)}`);
-  const xml = await res.text();
-  const self = decodeURIComponent(new URL(dirUrl(d)).pathname).replace(/\/+$/, '');
+  let xml: string;
+  try {
+    xml = await res.text();
+  } catch (e) {
+    throw new DavError(`读取备份目录响应失败：${(e as Error).message}`);
+  }
+  const self = decodeURIComponent(new URL(base).pathname).replace(/\/+$/, '');
   const out: DavFile[] = [];
   for (const part of xml.split(/<(?:[\w-]+:)?response[\s>]/i).slice(1)) {
-    const href = part.match(/<(?:[\w-]+:)?href[^>]*>([^<]+)</i)?.[1];
-    if (!href) continue;
+    const rawHref = part.match(/<(?:[\w-]+:)?href[^>]*>([^<]+)</i)?.[1]?.trim();
+    if (!rawHref) continue;
+    const href = decodeXml(rawHref);
     let p: string;
     try {
-      p = decodeURIComponent(href.startsWith('http') ? new URL(href).pathname : href).replace(/\/+$/, '');
+      p = decodeURIComponent(/^https?:/i.test(href) ? new URL(href).pathname : href).replace(/\/+$/, '');
     } catch {
       continue;
     }
     if (p === self) continue;
-    const size = Number(part.match(/<(?:[\w-]+:)?getcontentlength[^>]*>(\d+)</i)?.[1] ?? -1);
+    const size = Number(part.match(/<(?:[\w-]+:)?getcontentlength[^>]*>\s*(\d+)\s*</i)?.[1] ?? -1);
     out.push({ name: p.split('/').pop() ?? '', size });
   }
   return out;
@@ -92,7 +126,11 @@ export async function put(d: Dav, name: string, data: Buffer) {
 export async function download(d: Dav, name: string): Promise<Buffer> {
   const res = await request(d, 'GET', dirUrl(d) + encodeURIComponent(name));
   if (res.status !== 200) throw new DavError(`下载备份失败：${explain(res.status)}`);
-  return Buffer.from(await res.arrayBuffer());
+  try {
+    return Buffer.from(await res.arrayBuffer());
+  } catch (e) {
+    throw new DavError(`下载备份中断：${(e as Error).message}`);
+  }
 }
 
 export async function remove(d: Dav, name: string) {

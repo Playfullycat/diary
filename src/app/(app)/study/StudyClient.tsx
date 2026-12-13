@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, speak, speakable } from '@/lib/client';
 import { GRADES, GRADE_LABEL, intervalText, nextState, type Grade } from '@/lib/srs';
 
@@ -17,6 +17,8 @@ export interface Card {
   interval_days: number;
   ease: number;
   reps: number;
+  /** 从没复习过的新词（due_at IS NULL） */
+  isNew?: boolean;
   /** 这一轮里已经答过"忘了"、排到队尾再来的 */
   retry?: boolean;
 }
@@ -46,6 +48,7 @@ export default function StudyClient({ initial, total, moreNew, nextDue }: { init
   const [forgot, setForgot] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const busyRef = useRef(false);
 
   useEffect(() => {
     if (localStorage.getItem(MODE_KEY) === 'zh') setMode('zh');
@@ -60,19 +63,25 @@ export default function StudyClient({ initial, total, moreNew, nextDue }: { init
   const card = queue[0];
 
   async function grade(g: Grade) {
-    if (!card || busy) return;
+    if (!card || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError('');
+    const current = card;
     try {
-      await api(`/api/vocab/${card.id}/review`, { grade: g });
-      const next = nextState(card, g);
-      setQueue((q) => (g === 'again' ? [...q.slice(1), { ...card, ...next, retry: true }] : q.slice(1)));
+      await api(`/api/vocab/${current.id}/review`, { grade: g });
+      const next = nextState(current, g);
+      setQueue((q) => {
+        const rest = q.filter((c) => c.id !== current.id);
+        return g === 'again' ? [...rest, { ...current, ...next, isNew: false, retry: true }] : rest;
+      });
       if (g === 'again') setForgot((n) => n + 1);
       else setDone((n) => n + 1);
       setShown(false);
     } catch (e) {
       setError((e as Error).message);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -80,12 +89,15 @@ export default function StudyClient({ initial, total, moreNew, nextDue }: { init
   // 键盘：空格看答案，1/2/3 打分
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (!card || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('.wc-modal, .mp-modal')) return;
+      if (e.target instanceof Element && e.target.closest('input, textarea, select, button, a, [role="tab"], [contenteditable]')) return;
       if (!shown && (e.key === ' ' || e.key === 'Enter')) {
         e.preventDefault();
         setShown(true);
       } else if (shown && ['1', '2', '3'].includes(e.key)) {
-        grade(GRADES[Number(e.key) - 1]);
+        e.preventDefault();
+        void grade(GRADES[Number(e.key) - 1]);
       }
     }
     window.addEventListener('keydown', onKey);
@@ -120,14 +132,16 @@ export default function StudyClient({ initial, total, moreNew, nextDue }: { init
             <h2>现在没有要复习的</h2>
           )}
           {total > 0 && moreNew > 0 && <p className="muted">还有 {moreNew} 个新词没开始学，<a href="/study">再来一组</a>。</p>}
-          {total > 0 && moreNew === 0 && nextDue && done + forgot === 0 && <p className="muted">下一个要复习的在{nextDueText(nextDue)}。</p>}
+          {total > 0 && moreNew === 0 && nextDue && done + forgot === 0 && (
+            <p className="muted">下一个要复习的在<span suppressHydrationWarning>{nextDueText(nextDue)}</span>。</p>
+          )}
           <p style={{ marginBottom: 0 }}><Link href="/">回到日记</Link></p>
         </div>
       </>
     );
   }
 
-  const isNew = !card.retry && card.reps === 0 && card.interval_days === 0;
+  const isNew = card.isNew ?? (!card.retry && card.reps === 0 && card.interval_days === 0);
   // 看中文想英文时，没填意思的词只能直接看英文
   const front = mode === 'zh' && card.meaning ? 'zh' : 'en';
 

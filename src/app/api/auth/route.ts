@@ -1,11 +1,14 @@
 import { NextResponse } from 'next/server';
 import {
-  createToken, hasPassword, hashPassword, loginLocked, recordLogin, sessionCookie, verifyPassword,
+  createToken, hasPassword, hashPassword, loginLocked, recordLogin, sameOriginGuard, sessionCookie, verifyPassword,
 } from '@/lib/auth';
 import { getSetting, setSetting } from '@/lib/settings';
 
 export async function POST(req: Request) {
-  const body = await req.json().catch(() => ({}));
+  const csrf = await sameOriginGuard(req);
+  if (csrf) return csrf;
+  const raw = await req.json().catch(() => null);
+  const body = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const action = String(body.action ?? '');
   const password = String(body.password ?? '');
 

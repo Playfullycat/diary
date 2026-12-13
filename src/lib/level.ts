@@ -16,8 +16,11 @@ export function levelInfo(): LevelInfo {
   const chosen = normalizeLevel(getSetting('level')) ?? 'A2';
   const mode = getSetting('level_mode') === 'manual' ? 'manual' : 'auto';
   const rows = all<{ level_estimate: string }>(
-    `SELECT level_estimate FROM reviews WHERE level_estimate IS NOT NULL AND level_estimate != ''
-     ORDER BY id DESC LIMIT 5`,
+    `SELECT r.level_estimate
+     FROM reviews r
+     WHERE r.id = (SELECT MAX(id) FROM reviews WHERE entry_id = r.entry_id)
+       AND r.level_estimate IS NOT NULL AND r.level_estimate != ''
+     ORDER BY r.id DESC LIMIT 5`,
   );
   const idx = rows.map((r) => CODES.indexOf(r.level_estimate)).filter((i) => i >= 0).sort((a, b) => a - b);
   const detected = idx.length >= 3 ? CODES[idx[Math.floor((idx.length - 1) / 2)]] : null;

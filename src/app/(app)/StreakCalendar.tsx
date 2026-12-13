@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { isValidIsoDate } from '@/lib/shared';
 
 export interface DayStat {
   date: string;
@@ -17,7 +18,7 @@ function addDays(date: string, n: number) {
 
 /** 当前连续天数（今天还没写不算断）和历史最长连续天数 */
 export function streaks(dates: string[], today: string) {
-  const set = new Set(dates);
+  const set = new Set(dates.filter(isValidIsoDate));
   let current = 0;
   let d = set.has(today) ? today : addDays(today, -1);
   while (set.has(d)) {

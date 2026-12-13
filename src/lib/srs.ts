@@ -29,8 +29,9 @@ export function nextState(card: CardState, grade: Grade): CardState {
   const ease = card.ease || 2.5;
   if (grade === 'again') return { interval_days: 0, ease: Math.max(1.3, ease - 0.2), reps: 0 };
   if (grade === 'hard') {
+    const nextInterval = card.reps === 0 ? 1 : Math.max(card.interval_days + 1, Math.round(card.interval_days * 1.2));
     return {
-      interval_days: card.reps === 0 ? 1 : Math.max(card.interval_days + 1, Math.round(card.interval_days * 1.2)),
+      interval_days: Math.min(nextInterval, 365),
       ease: Math.max(1.3, ease - 0.15),
       reps: card.reps + 1,
     };

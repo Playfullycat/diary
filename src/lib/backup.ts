@@ -102,6 +102,7 @@ function encrypt(buf: Buffer, password: string) {
 }
 
 function decrypt(buf: Buffer, password: string) {
+  if (buf.length < 52) throw new Error('加密备份文件已损坏（内容不完整）');
   const salt = buf.subarray(8, 24);
   const iv = buf.subarray(24, 36);
   const tag = buf.subarray(36, 52);
@@ -141,7 +142,12 @@ export function keepDays() {
  * （免得停用一段时间后把备份删光）。恢复前的保险备份另外保留最近 3 份。
  * 只处理符合命名规则的文件，返回应删除的文件名。
  */
-export function toDelete(names: string[], days: number, now = new Date()): string[] {
+export function toDelete(
+  names: string[],
+  days: number,
+  now = new Date(),
+  opts: { protect?: string; onlyPreRestore?: boolean } = {},
+): string[] {
   const today = Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86400000);
   const parsed = names
     .map((n) => {
@@ -151,17 +157,22 @@ export function toDelete(names: string[], days: number, now = new Date()): strin
       return { n, sort: m[1] + m[2] + m[3] + m[4], day: m[1] + m[2] + m[3], age: today - dayNum, pre: !!m[5] };
     })
     .filter((x) => x !== null)
-    .sort((a, b) => (a.sort < b.sort ? 1 : -1));
+    .sort((a, b) => b.sort.localeCompare(a.sort) || b.n.localeCompare(a.n));
 
   const keep = new Set<string>();
+  if (opts.protect) keep.add(opts.protect);
   parsed.filter((p) => p.pre).slice(0, 3).forEach((p) => keep.add(p.n));
   const regular = parsed.filter((p) => !p.pre);
-  if (regular[0]) keep.add(regular[0].n);
-  const seen = new Set<string>();
-  for (const p of regular) {
-    if (p.age >= days || seen.has(p.day)) continue;
-    seen.add(p.day);
-    keep.add(p.n);
+  if (opts.onlyPreRestore) {
+    regular.forEach((p) => keep.add(p.n));
+  } else {
+    if (regular[0]) keep.add(regular[0].n);
+    const seen = new Set<string>();
+    for (const p of regular) {
+      if (p.age >= days || seen.has(p.day)) continue;
+      seen.add(p.day);
+      keep.add(p.n);
+    }
   }
   return parsed.filter((p) => !keep.has(p.n)).map((p) => p.n);
 }
@@ -182,17 +193,20 @@ export interface BackupLog {
   message: string;
 }
 
-let running = false;
+const g = globalThis as unknown as { __diaryBackupRunning?: boolean };
 
 /** 执行一次备份：先写本地，再上传 WebDAV 并校验，最后按保留策略清理 */
-export async function runBackup(opts: { remote?: boolean; tag?: string } = {}): Promise<BackupLog> {
-  if (running) throw new Error('已有备份正在进行');
-  running = true;
+export async function runBackup(opts: { remote?: boolean; tag?: string; _alreadyLocked?: boolean } = {}): Promise<BackupLog> {
+  if (!opts._alreadyLocked) {
+    if (g.__diaryBackupRunning) throw new Error('已有备份或恢复正在进行');
+    g.__diaryBackupRunning = true;
+  }
   let file = '';
   let size = 0;
   let ok = 0;
   let remote: BackupLog['remote'] = 'skipped';
   const messages: string[] = [];
+  const onlyPreRestore = opts.tag === '-prerestore';
   try {
     const { data, ext } = buildBackupFile();
     file = `diary-${stamp()}${opts.tag ?? ''}${ext}`;
@@ -201,7 +215,13 @@ export async function runBackup(opts: { remote?: boolean; tag?: string } = {}): 
     fs.writeFileSync(path.join(BACKUP_DIR, file), data);
     ok = 1;
     const days = keepDays();
-    for (const n of toDelete(fs.readdirSync(BACKUP_DIR), days)) fs.rmSync(path.join(BACKUP_DIR, n), { force: true });
+    try {
+      for (const n of toDelete(fs.readdirSync(BACKUP_DIR), days, new Date(), { protect: file, onlyPreRestore })) {
+        fs.rmSync(path.join(BACKUP_DIR, n), { force: true });
+      }
+    } catch (e) {
+      messages.push(`清理本地旧备份时出错：${(e as Error).message}`);
+    }
 
     const cfg = opts.remote === false ? null : davConfig();
     if (cfg) {
@@ -211,7 +231,8 @@ export async function runBackup(opts: { remote?: boolean; tag?: string } = {}): 
         await dav.verify(cfg, file, size);
         remote = 'ok';
         try {
-          for (const n of toDelete((await dav.list(cfg)).map((f) => f.name), days)) await dav.remove(cfg, n);
+          const del = toDelete((await dav.list(cfg)).map((f) => f.name), days, new Date(), { protect: file, onlyPreRestore });
+          for (const n of del) await dav.remove(cfg, n);
         } catch (e) {
           messages.push(`清理网盘旧备份时出错：${(e as Error).message}`);
         }
@@ -223,7 +244,7 @@ export async function runBackup(opts: { remote?: boolean; tag?: string } = {}): 
   } catch (e) {
     messages.push(`本地备份失败：${(e as Error).message}`);
   } finally {
-    running = false;
+    if (!opts._alreadyLocked) g.__diaryBackupRunning = false;
   }
   const info = run(
     'INSERT INTO backup_log(created_at, file, size, ok, remote, message) VALUES(?,?,?,?,?,?)',
@@ -234,7 +255,12 @@ export async function runBackup(opts: { remote?: boolean; tag?: string } = {}): 
     remote,
     messages.join('；'),
   );
-  run('DELETE FROM backup_log WHERE id NOT IN (SELECT id FROM backup_log ORDER BY id DESC LIMIT 60)');
+  run(
+    `DELETE FROM backup_log
+     WHERE id NOT IN (SELECT id FROM backup_log ORDER BY id DESC LIMIT 60)
+       AND id NOT IN (SELECT id FROM backup_log WHERE ok = 1 AND file NOT LIKE '%prerestore%' ORDER BY id DESC LIMIT 1)
+       AND id NOT IN (SELECT id FROM backup_log WHERE remote = 'ok' ORDER BY id DESC LIMIT 1)`,
+  );
   return get<BackupLog>('SELECT * FROM backup_log WHERE id = ?', Number(info.lastInsertRowid))!;
 }
 
@@ -270,40 +296,52 @@ export async function restore(file: Buffer, password?: string) {
     throw new Error('备份文件格式不对');
   }
 
-  await runBackup({ remote: false, tag: '-prerestore' });
+  if (g.__diaryBackupRunning) throw new Error('已有备份或恢复正在进行，请稍后再试');
+  g.__diaryBackupRunning = true;
+  let preBackupSaved = false;
+  try {
+    const hasCurrentData = !!(get('SELECT 1 FROM entries LIMIT 1') || get('SELECT 1 FROM vocab LIMIT 1'));
+    if (hasCurrentData) {
+      const pre = await runBackup({ remote: false, tag: '-prerestore', _alreadyLocked: true });
+      if (!pre.ok) throw new Error(`恢复前保存本地保底备份失败，已中止恢复：${pre.message || '请检查磁盘空间和目录权限'}`);
+      preBackupSaved = true;
+    }
 
-  transaction(() => {
-    run('DELETE FROM translations');
-    run('DELETE FROM exercises');
-    run('DELETE FROM reports');
-    run('DELETE FROM reading');
-    run('DELETE FROM reviews');
-    run('DELETE FROM entries');
-    run('DELETE FROM vocab');
-    for (const table of ['entries', 'reviews', 'vocab', 'translations', 'exercises', 'reports', 'reading'] as const) {
-      const cols = COLS[table];
-      const sql = `INSERT INTO ${table}(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`;
-      for (const row of (data[table] ?? []) as Record<string, unknown>[]) {
-        const values = cols.map((c) => {
-          const v = row[c];
-          if (v === undefined || v === null) {
-            if (c === 'ease') return 2.5;
-            if (c === 'kind') return 'word';
-            if (c === 'interval_days' || c === 'reps') return 0;
-            if (['level_estimate', 'model', 'entry_id', 'due_at', 'score', 'done_at'].includes(c)) return null;
-            if (c === 'answers' || c === 'feedback' || c === 'focus') return '[]';
-            return '';
-          }
-          return v as string | number;
-        });
-        run(sql, ...values);
+    transaction(() => {
+      run('DELETE FROM translations');
+      run('DELETE FROM exercises');
+      run('DELETE FROM reports');
+      run('DELETE FROM reading');
+      run('DELETE FROM reviews');
+      run('DELETE FROM entries');
+      run('DELETE FROM vocab');
+      for (const table of ['entries', 'reviews', 'vocab', 'translations', 'exercises', 'reports', 'reading'] as const) {
+        const cols = COLS[table];
+        const sql = `INSERT INTO ${table}(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`;
+        for (const row of (data[table] ?? []) as Record<string, unknown>[]) {
+          const values = cols.map((c) => {
+            const v = row[c];
+            if (v === undefined || v === null) {
+              if (c === 'ease') return 2.5;
+              if (c === 'kind') return 'word';
+              if (c === 'interval_days' || c === 'reps') return 0;
+              if (['level_estimate', 'model', 'entry_id', 'due_at', 'score', 'done_at'].includes(c)) return null;
+              if (c === 'answers' || c === 'feedback' || c === 'focus') return '[]';
+              return '';
+            }
+            return v as string | number;
+          });
+          run(sql, ...values);
+        }
       }
-    }
-    for (const [k, v] of Object.entries(data.settings ?? {})) {
-      if (!SECRET_KEYS.includes(k) && typeof v === 'string') setSetting(k, v);
-    }
-  });
-  return { entries: data.entries.length, vocab: data.vocab.length };
+      for (const [k, v] of Object.entries(data.settings ?? {})) {
+        if (!SECRET_KEYS.includes(k) && typeof v === 'string') setSetting(k, v);
+      }
+    });
+  } finally {
+    g.__diaryBackupRunning = false;
+  }
+  return { entries: data.entries.length, vocab: data.vocab.length, preBackupSaved };
 }
 
 export interface RemoteBackup {
@@ -331,7 +369,9 @@ export async function listRemote(): Promise<RemoteBackup[]> {
       sort: m[1] + m[2] + m[3] + t,
     });
   }
-  return out.sort((a, b) => (a.sort < b.sort ? 1 : -1)).map(({ sort: _sort, ...rest }) => rest);
+  return out
+    .sort((a, b) => b.sort.localeCompare(a.sort) || b.name.localeCompare(a.name))
+    .map(({ sort: _sort, ...rest }) => rest);
 }
 
 /** 从网盘下载一份备份并恢复；不指定文件名就用最新的一份 */
@@ -358,7 +398,10 @@ export interface BackupHealth {
 
 export function backupHealth(): BackupHealth {
   const remoteConfigured = !!davConfig();
-  const lastOk = get<{ created_at: string }>('SELECT created_at FROM backup_log WHERE ok = 1 ORDER BY id DESC LIMIT 1')?.created_at ?? null;
+  const lastOk =
+    get<{ created_at: string }>(
+      "SELECT created_at FROM backup_log WHERE ok = 1 AND file NOT LIKE '%prerestore%' ORDER BY id DESC LIMIT 1",
+    )?.created_at ?? null;
   const lastRemoteOk =
     get<{ created_at: string }>("SELECT created_at FROM backup_log WHERE remote = 'ok' ORDER BY id DESC LIMIT 1")?.created_at ?? null;
   const first = get<{ created_at: string }>('SELECT created_at FROM entries ORDER BY id LIMIT 1')?.created_at;

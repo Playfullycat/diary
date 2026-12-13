@@ -2,6 +2,18 @@
 
 export type IssueType = 'chinese' | 'spelling' | 'grammar' | 'word_choice' | 'unnatural' | 'punctuation';
 export type Severity = 'must' | 'suggest' | 'advanced';
+export type AiMode = 'api' | 'manual';
+
+export interface AiAvailability {
+  mode: AiMode;
+  hasKey: boolean;
+  apiReady: boolean;
+}
+
+export function modelDisplayName(model: string | null | undefined): string {
+  if (model === 'manual') return '手动导入';
+  return model ?? '';
+}
 
 export interface Issue {
   original: string;
@@ -118,3 +130,51 @@ export const AI_PRESETS = [
   { id: 'moonshot', name: 'Kimi（Moonshot）', protocol: 'openai', baseUrl: 'https://api.moonshot.cn/v1', model: '', hint: '填 Moonshot 的模型名' },
   { id: 'custom', name: '自定义 / 中转', protocol: 'openai', baseUrl: '', model: '', hint: '填中转站提供的模型名' },
 ] as const;
+export const TTS_MAX_CHARS = 1500;
+
+/** 严格校验真实存在的 YYYY-MM-DD 日历日期（拦截 2026-99-99 等伪日期） */
+export function isValidIsoDate(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const [y, m, d] = s.split('-').map(Number);
+  if (y < 1970 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return !Number.isNaN(dt.getTime()) && dt.toISOString().slice(0, 10) === s;
+}
+
+export const WORD_CHAR = /[A-Za-z0-9'’]/;
+
+function locateWordBoundary(text: string, needle: string, from: number, occupied: { start: number; end: number }[]) {
+  if (!needle) return -1;
+  const headWord = WORD_CHAR.test(needle[0] ?? '');
+  const tailWord = WORD_CHAR.test(needle[needle.length - 1] ?? '');
+  let at = text.indexOf(needle, from);
+  while (at >= 0) {
+    const end = at + needle.length;
+    const headOk = !headWord || at === 0 || !WORD_CHAR.test(text[at - 1]);
+    const tailOk = !tailWord || end >= text.length || !WORD_CHAR.test(text[end]);
+    const overlaps = occupied.some((r) => at < r.end && end > r.start);
+    if (headOk && tailOk && !overlaps) return at;
+    at = text.indexOf(needle, at + 1);
+  }
+  return -1;
+}
+
+function locateRaw(text: string, needle: string, from: number, occupied: { start: number; end: number }[]) {
+  if (!needle) return -1;
+  let at = text.indexOf(needle, from);
+  while (at >= 0) {
+    const end = at + needle.length;
+    if (!occupied.some((r) => at < r.end && end > r.start)) return at;
+    at = text.indexOf(needle, at + 1);
+  }
+  return -1;
+}
+
+/** 定位修改片段在原文中的非重叠位置：优先按整词匹配（从 cursor 起，再从头），找不到时降级到子串匹配 */
+export function locateIssueSpan(text: string, needle: string, cursor: number, occupied: { start: number; end: number }[]) {
+  let at = locateWordBoundary(text, needle, cursor, occupied);
+  if (at < 0 && cursor > 0) at = locateWordBoundary(text, needle, 0, occupied);
+  if (at < 0) at = locateRaw(text, needle, cursor, occupied);
+  if (at < 0 && cursor > 0) at = locateRaw(text, needle, 0, occupied);
+  return at >= 0 ? { start: at, end: at + needle.length } : null;
+}

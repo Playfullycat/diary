@@ -6,6 +6,8 @@ import {
   type AuthenticationResponseJSON,
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
+import { cookies } from 'next/headers';
+import { isHttps, signPayload, verifySignedPayload } from './auth';
 import { all, get, localDate, nowIso, run } from './db';
 
 /**
@@ -40,22 +42,73 @@ const RP_NAME = '英语日记';
 const USER_ID = new TextEncoder().encode('english-diary-owner');
 const TTL = 5 * 60 * 1000;
 
-// 发出去还没用掉的挑战值：一次性，5 分钟过期。单进程应用，放内存里就够了
-const g = globalThis as unknown as { __diaryChallenges?: Map<string, number> };
-const challenges = (g.__diaryChallenges ??= new Map<string, number>());
+export const LOGIN_CHALLENGE_COOKIE = 'diary_pk_login';
 
-function remember(challenge: string) {
-  const now = Date.now();
-  for (const [c, exp] of challenges) if (exp < now) challenges.delete(c);
-  // 登录的挑战值不用登录就能要，限制数量免得被刷爆内存
-  while (challenges.size >= 100) challenges.delete(challenges.keys().next().value as string);
-  challenges.set(challenge, now + TTL);
+interface ChallengeEntry {
+  rpID: string;
+  origin: string;
+  exp: number;
 }
 
-function consume(challenge: string) {
-  const exp = challenges.get(challenge);
-  challenges.delete(challenge);
-  return !!exp && exp >= Date.now();
+// 注册挑战（仅已登录用户可创建，与未登录的登录挑战彻底隔离）与已消费登录挑战防重放记录
+const g = globalThis as unknown as {
+  __diaryRegChallenges?: Map<string, ChallengeEntry>;
+  __diaryUsedLoginChallenges?: Map<string, number>;
+};
+const regChallenges = (g.__diaryRegChallenges ??= new Map<string, ChallengeEntry>());
+const usedLoginChallenges = (g.__diaryUsedLoginChallenges ??= new Map<string, number>());
+
+function rememberRegister(challenge: string, rpID: string, origin: string) {
+  const now = Date.now();
+  for (const [c, entry] of regChallenges) if (entry.exp < now) regChallenges.delete(c);
+  while (regChallenges.size >= 50) regChallenges.delete(regChallenges.keys().next().value as string);
+  regChallenges.set(challenge, { rpID, origin, exp: now + TTL });
+}
+
+function consumeRegister(challenge: string, rpID: string, origin: string) {
+  const entry = regChallenges.get(challenge);
+  regChallenges.delete(challenge);
+  return !!entry && entry.exp >= Date.now() && entry.rpID === rpID && entry.origin === origin;
+}
+
+export function loginChallengeCookie(req: Request, value: string) {
+  return {
+    name: LOGIN_CHALLENGE_COOKIE,
+    value,
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    secure: isHttps(req),
+    path: '/api/passkey',
+    maxAge: value ? Math.floor(TTL / 1000) : 0,
+  };
+}
+
+function packLoginChallenge(challenge: string, rpID: string, origin: string) {
+  const payload = Buffer.from(JSON.stringify({ c: challenge, r: rpID, o: origin, e: Date.now() + TTL }), 'utf8').toString('base64url');
+  return `${payload}.${signPayload(`pk:${payload}`)}`;
+}
+
+async function consumeLoginChallenge(challenge: string, rpID: string, origin: string) {
+  const jar = await cookies();
+  const token = jar.get(LOGIN_CHALLENGE_COOKIE)?.value;
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  if (!payload || !sig || !verifySignedPayload(`pk:${payload}`, sig)) return false;
+  let data: { c?: string; r?: string; o?: string; e?: number };
+  try {
+    data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    return false;
+  }
+  const now = Date.now();
+  if (!data.c || !data.e || data.e < now) return false;
+  if (data.c !== challenge || data.r !== rpID || data.o !== origin) return false;
+  for (const [k, exp] of usedLoginChallenges) if (exp < now) usedLoginChallenges.delete(k);
+  if (usedLoginChallenges.has(challenge)) return false;
+  usedLoginChallenges.set(challenge, data.e);
+  return true;
 }
 
 /** 浏览器所在的网址。浏览器发 POST 时会带 Origin，页面脚本改不了它 */
@@ -67,6 +120,16 @@ function site(req: Request) {
   } catch {
     throw new PasskeyError('无法确定当前网址，请直接在浏览器里打开本站操作');
   }
+  const isLocal = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]';
+  const validProto = url.protocol === 'https:' || (url.protocol === 'http:' && isLocal);
+  if (url.origin === 'null' || !url.hostname || !validProto) {
+    throw new PasskeyError('通行密钥只在 HTTPS 网址或本机 localhost 下可用');
+  }
+  const host = (req.headers.get('x-forwarded-host') ?? req.headers.get('host') ?? '').split(',')[0].trim().toLowerCase();
+  const isInternalHost = /^(localhost|127\.0\.0\.1|\[::1\]|diary)(:\d+)?$/.test(host);
+  if (host && url.host.toLowerCase() !== host && !(isInternalHost && !isLocal)) {
+    throw new PasskeyError('请求来源与当前站点网址不匹配');
+  }
   return { origin: url.origin, rpID: url.hostname };
 }
 
@@ -75,13 +138,21 @@ export function passkeyCount() {
 }
 
 export function listPasskeys(): PasskeyView[] {
-  return all<Row>('SELECT * FROM passkeys ORDER BY created_at').map((r) => ({
-    id: r.id,
-    name: r.name,
-    host: new URL(r.origin).host,
-    created_at: r.created_at,
-    last_used_at: r.last_used_at,
-  }));
+  return all<Row>('SELECT * FROM passkeys ORDER BY created_at').map((r) => {
+    let host = r.rp_id;
+    try {
+      host = new URL(r.origin).host;
+    } catch {
+      // 保留 rp_id 作为降级显示
+    }
+    return {
+      id: r.id,
+      name: r.name,
+      host,
+      created_at: r.created_at,
+      last_used_at: r.last_used_at,
+    };
+  });
 }
 
 export function deletePasskey(id: string) {
@@ -89,7 +160,7 @@ export function deletePasskey(id: string) {
 }
 
 export async function registerOptions(req: Request) {
-  const { rpID } = site(req);
+  const { origin, rpID } = site(req);
   const existing = all<Row>('SELECT * FROM passkeys WHERE rp_id = ?', rpID);
   const options = await generateRegistrationOptions({
     rpName: RP_NAME,
@@ -99,10 +170,10 @@ export async function registerOptions(req: Request) {
     userDisplayName: RP_NAME,
     attestationType: 'none',
     // 同一个设备不重复添加
-    excludeCredentials: existing.map((r) => ({ id: r.id, transports: JSON.parse(r.transports) as string[] })),
+    excludeCredentials: existing.map((r) => ({ id: r.id, transports: JSON.parse(r.transports) })),
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
   });
-  remember(options.challenge);
+  rememberRegister(options.challenge, rpID, origin);
   return options;
 }
 
@@ -112,7 +183,7 @@ export async function register(req: Request, response: RegistrationResponseJSON,
   try {
     out = await verifyRegistrationResponse({
       response,
-      expectedChallenge: consume,
+      expectedChallenge: (c) => consumeRegister(c, rpID, origin),
       expectedOrigin: origin,
       expectedRPID: rpID,
       requireUserVerification: true,
@@ -137,24 +208,28 @@ export async function register(req: Request, response: RegistrationResponseJSON,
 }
 
 export async function loginOptions(req: Request) {
-  const { rpID } = site(req);
+  const { origin, rpID } = site(req);
   if (!get('SELECT id FROM passkeys WHERE rp_id = ?', rpID)) {
     throw new PasskeyError('这个网址下还没有添加通行密钥，请用密码登录后在设置里添加');
   }
   // 不列出具体的钥匙，由浏览器让用户从已保存的通行密钥里选
   const options = await generateAuthenticationOptions({ rpID, userVerification: 'required' });
-  remember(options.challenge);
-  return options;
+  const challengeToken = packLoginChallenge(options.challenge, rpID, origin);
+  return { options, challengeToken };
 }
 
-export async function login(response: AuthenticationResponseJSON) {
+export async function login(req: Request, response: AuthenticationResponseJSON) {
+  const { origin, rpID } = site(req);
   const row = get<Row>('SELECT * FROM passkeys WHERE id = ?', String(response?.id ?? ''));
   if (!row) throw new PasskeyError('这个通行密钥没有在本站登记，或者已经被删除');
+  if (row.origin !== origin || row.rp_id !== rpID) {
+    throw new PasskeyError('这个通行密钥不是在当前网址下添加的');
+  }
   let out;
   try {
     out = await verifyAuthenticationResponse({
       response,
-      expectedChallenge: consume,
+      expectedChallenge: (c) => consumeLoginChallenge(c, rpID, origin),
       expectedOrigin: row.origin,
       expectedRPID: row.rp_id,
       requireUserVerification: true,
@@ -162,7 +237,7 @@ export async function login(response: AuthenticationResponseJSON) {
         id: row.id,
         publicKey: new Uint8Array(Buffer.from(row.public_key, 'base64url')),
         counter: row.counter,
-        transports: JSON.parse(row.transports) as string[],
+        transports: JSON.parse(row.transports),
       },
     });
   } catch (e) {

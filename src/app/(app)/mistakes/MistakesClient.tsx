@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useMemo, useState } from 'react';
 import type { EntryStat, Mistake } from '@/lib/mistakes';
+import { addDays } from '@/lib/practice';
 import { ISSUE_TYPE_LABEL, SEVERITY_LABEL, type IssueType } from '@/lib/shared';
 
 const RANGES = [
@@ -13,12 +14,9 @@ const RANGES = [
 
 const EXAMPLES = 8;
 
-function sinceDate(days: number) {
+function sinceDate(today: string, days: number) {
   if (!days) return '';
-  const d = new Date();
-  d.setDate(d.getDate() - days + 1);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return addDays(today, -days + 1);
 }
 
 /** 每 100 词里"必须改"的数量 */
@@ -28,14 +26,14 @@ function rate(list: EntryStat[]) {
   return (list.reduce((s, e) => s + e.must, 0) / words) * 100;
 }
 
-export default function MistakesClient({ mistakes, entries }: { mistakes: Mistake[]; entries: EntryStat[] }) {
+export default function MistakesClient({ mistakes, entries, today }: { mistakes: Mistake[]; entries: EntryStat[]; today: string }) {
   const [range, setRange] = useState<(typeof RANGES)[number]['id']>('all');
   const [type, setType] = useState<IssueType | 'all'>('all');
   const [mustOnly, setMustOnly] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [more, setMore] = useState(false);
 
-  const since = sinceDate(RANGES.find((r) => r.id === range)!.days);
+  const since = sinceDate(today, RANGES.find((r) => r.id === range)!.days);
   const inRange = useMemo(
     () => mistakes.filter((m) => m.date >= since && (!mustOnly || m.severity === 'must')),
     [mistakes, since, mustOnly],
@@ -48,16 +46,18 @@ export default function MistakesClient({ mistakes, entries }: { mistakes: Mistak
     return [...map.entries()].sort((a, b) => b[1] - a[1]);
   }, [inRange]);
 
+  const activeType = type === 'all' || byType.some(([t]) => t === type) ? type : 'all';
+
   const groups = useMemo(() => {
     const map = new Map<string, Mistake[]>();
     for (const m of inRange) {
-      if (type !== 'all' && m.type !== type) continue;
+      if (activeType !== 'all' && m.type !== activeType) continue;
       const list = map.get(m.group);
       if (list) list.push(m);
       else map.set(m.group, [m]);
     }
     return [...map.entries()].sort((a, b) => b[1].length - a[1].length);
-  }, [inRange, type]);
+  }, [inRange, activeType]);
 
   const top = groups[0]?.[1].length ?? 1;
   // 进步情况：最近 5 篇和再之前 5 篇比（entries 按日期从新到旧）
@@ -102,15 +102,15 @@ export default function MistakesClient({ mistakes, entries }: { mistakes: Mistak
       )}
 
       <div className="row" style={{ marginBottom: 14 }}>
-        <button className={`chip ${type === 'all' ? 'on' : ''}`} onClick={() => { setType('all'); setOpen(null); }}>全部类型 {inRange.length}</button>
+        <button className={`chip ${activeType === 'all' ? 'on' : ''}`} onClick={() => { setType('all'); setOpen(null); }}>全部类型 {inRange.length}</button>
         {byType.map(([t, n]) => (
-          <button key={t} className={`chip ${type === t ? 'on' : ''}`} onClick={() => { setType(t); setOpen(null); }}>
+          <button key={t} className={`chip ${activeType === t ? 'on' : ''}`} onClick={() => { setType(t); setOpen(null); }}>
             {ISSUE_TYPE_LABEL[t]} {n}
           </button>
         ))}
         <span className="spacer" />
         <label className="small muted" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <input type="checkbox" checked={mustOnly} onChange={(e) => setMustOnly(e.target.checked)} />
+          <input type="checkbox" checked={mustOnly} onChange={(e) => { setMustOnly(e.target.checked); setOpen(null); }} />
           只看必须改的
         </label>
       </div>
